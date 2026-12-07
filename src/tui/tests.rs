@@ -1413,6 +1413,7 @@ fn mouse_wheel_scrolls_content_without_recalling_history() {
     use crossterm::event::MouseEventKind;
     for detailed in [false, true] {
         let mut app = app();
+        app.terminal_selection = false;
         app.history.record("old input").unwrap();
         app.input = input::editor("unsent draft", Lang::Zh);
         let cursor = app.input.cursor();
@@ -1438,6 +1439,7 @@ fn mouse_wheel_scrolls_content_without_recalling_history() {
 fn mouse_wheel_scrolls_modal_without_changing_permission() {
     use crossterm::event::MouseEventKind;
     let mut app = app();
+    app.terminal_selection = false;
     app.panel = Some(Panel::Help { scroll: 0 });
     wheel(&mut app, MouseEventKind::ScrollDown);
     assert!(matches!(app.panel, Some(Panel::Help { scroll }) if scroll > 0));

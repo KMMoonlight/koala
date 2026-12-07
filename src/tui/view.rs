@@ -331,14 +331,11 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool) {
     if app.temporary {
         f.render_widget(
-            Paragraph::new(app.hint.as_deref().unwrap_or(i18n::text(
-                app.lang,
-                if terminal_selection {
-                    Key::TerminalSelectionActive
-                } else {
-                    Key::BtwKeys
-                },
-            )))
+            Paragraph::new(
+                app.hint
+                    .as_deref()
+                    .unwrap_or(i18n::text(app.lang, Key::BtwKeys)),
+            )
             .style(theme::key_hint()),
             area,
         );
@@ -351,18 +348,10 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool
         }
         crate::config::PermissionMode::NeverAsk => theme::error(),
     };
-    let mut spans = Vec::new();
-    if terminal_selection {
-        spans.push(Span::styled(
-            i18n::text(app.lang, Key::TerminalSelectionActive),
-            theme::accent(),
-        ));
-        spans.push(Span::styled(" · ", theme::muted()));
-    }
-    spans.extend([
+    let mut spans = vec![
         Span::styled(app.permission_mode.label(), permission_style),
         Span::styled(" · ", theme::text()),
-    ]);
+    ];
     if app.plan_mode {
         spans.push(Span::styled("Plan · ", theme::plan()));
     }
@@ -410,7 +399,7 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool
         theme::muted(),
     ));
     let left = Line::from(spans);
-    let left_width = left.width() as u16;
+    let hint_space = usize::from(area.width).saturating_sub(left.width() + 2);
     f.render_widget(Paragraph::new(left), area);
     let hint = if app.permission.is_some() || app.panel.is_some() {
         ""
@@ -425,10 +414,16 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool
     } else if !app.transcript.following() {
         i18n::text(app.lang, Key::StatusBarHintBottom)
     } else {
-        i18n::text(app.lang, Key::StatusBarHintHelp)
+        let copy_hint = i18n::text(app.lang, Key::TerminalSelectionActive);
+        if terminal_selection && Line::from(copy_hint).width() <= hint_space {
+            copy_hint
+        } else {
+            i18n::text(app.lang, Key::StatusBarHintHelp)
+        }
     };
-    let hint_width = Line::from(hint).width() as u16;
-    if hint_width > 0 && area.width > left_width + hint_width + 2 {
+    let hint_width = Line::from(hint).width();
+    if hint_width > 0 && hint_width <= hint_space {
+        let hint_width = hint_width as u16;
         // Paragraph applies its base style to its entire area, even blank cells.
         // Restrict dim styling to the hint so it cannot overwrite status colors.
         let hint_area = Rect::new(area.right() - hint_width, area.y, hint_width, area.height);

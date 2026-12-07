@@ -182,7 +182,7 @@ impl App {
             clipboard_copy_pending: None,
             clipboard_owner: Default::default(),
             mouse: mouse::State::default(),
-            terminal_selection: false,
+            terminal_selection: true,
             permission: None,
             busy: false,
             queue: queue::Queue::default(),
@@ -287,7 +287,6 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
         std::io::stdout(),
         crossterm::cursor::SetCursorStyle::SteadyBar,
         crossterm::event::EnableBracketedPaste,
-        crossterm::event::EnableMouseCapture,
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         )
@@ -295,10 +294,15 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
         Ok(()) => event_loop(&mut terminal, &mut app, events).await,
         Err(e) => Err(e.into()),
     };
+    if !app.terminal_selection {
+        let _ = crossterm::execute!(
+            terminal.backend_mut(),
+            crossterm::event::DisableMouseCapture
+        );
+    }
     let _ = crossterm::execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
-        crossterm::event::DisableMouseCapture,
         crossterm::event::DisableBracketedPaste,
         crossterm::cursor::SetCursorStyle::DefaultUserShape
     );
