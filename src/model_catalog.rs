@@ -338,6 +338,10 @@ mod tests {
     #[ignore = "requires access to the public models.dev API"]
     async fn live_deepseek_v4_flash_context_window() {
         let catalog = ModelCatalog::fetch(CATALOG_URL).await.unwrap();
+        let published = catalog.0["deepseek"].models["deepseek-v4-flash"]
+            .limit
+            .context;
+        assert!(published > 0);
         let window = catalog
             .context_window("https://api.deepseek.com/v1", "deepseek-v4-flash")
             .unwrap();
@@ -345,6 +349,6 @@ mod tests {
             "deepseek-v4-flash: context_window={window} tokens, 75%={} tokens",
             window * 75 / 100
         );
-        assert_eq!(window, 1_000_000);
+        assert_eq!(window, published);
     }
 }
