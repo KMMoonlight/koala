@@ -31,6 +31,8 @@ model = "gpt-4o-mini"                       # 模型名
 
 
 [agent]
+# login_shell = false # Bash 工具按需加载 login profile
+# trusted_projects = ["/absolute/path/to/project"] # 允许项目指令及 .koala/skills
 max_tool_rounds = "unlimited"           # 不限制轮数；非负整数设置上限，0 禁止工具调用
 max_retries = 5
 compact_threshold = 75                   # 达到上下文窗口的 75% 时压缩，取值 1..100
@@ -44,6 +46,7 @@ session_dir = ".koala/session"              # 会话转录目录：通用 JSONL 
 # 权限等级：normal / ask_when_need / auto_edit / never_ask
 # 对话内 /permissions 切换；方向键选择，Enter 确认，Esc 取消
 [permissions]
+# protected_paths = ["deploy", "infra/production.toml"]
 mode = "ask_when_need"
 # allow 在 ask_when_need / auto_edit 下自动放行指定工具；所有档位都优先执行 deny。
 # never_ask 自动放行未被 deny 禁止的工具，不再请求审批。
@@ -60,6 +63,8 @@ turn_end = []
 
 # Extensions are trusted local programs. All extensions load in the listed order.
 [extensions]
+# read_only_tools = { "context-example" = ["lookup"] } # 用户授予的只读工具
+# required_hooks = ["policy-extension"] # 任一已订阅 hook 出错时停止该阶段
 manifests = [] # e.g. ["/absolute/path/to/.koala/extensions/context-example/extension.toml"]
 timeout_secs = 30
 

@@ -1,0 +1,72 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      macos_runner: macos-latest
+  package:
+    needs: ci
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      UPDATE_HOMEBREW: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add aarch64-apple-darwin
+      - run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package the Homebrew archive
+        run: python3 scripts/package-release.py "$GITHUB_REF_NAME"
+      - name: Publish the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="target/koala-${GITHUB_REF_NAME#v}-darwin-arm64.tar.gz"
+          if assets=$(gh release view "$GITHUB_REF_NAME" --json assets -q '.assets[].name'); then
+            if ! grep -Fxq "$(basename "$archive")" <<<"$assets"; then
+              gh release upload "$GITHUB_REF_NAME" "$archive"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" "$archive" --verify-tag --generate-notes
+          fi
+      - name: Propose the Homebrew formula update
+        if: env.UPDATE_HOMEBREW == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="koala-${version}-darwin-arm64.tar.gz"
+          tap="KMMoonlightQ/homebrew-tools"
+          formula="kmmoonlightq/tools/koala"
+          branch="codex/koala-${version}"
+          brew tap kmmoonlightq/tools
+          if [[ "$(brew info --json=v2 "$formula" | jq -r '.formulae[0].versions.stable')" == "$version" ]]; then
+            exit 0
+          fi
+          if [[ -n "$(gh pr list --repo "$tap" --head "$branch" --json number -q '.[].number')" ]]; then
+            exit 0
+          fi
+          gh release download "$GITHUB_REF_NAME" --pattern "$name" --dir "$RUNNER_TEMP"
+          sha=$(shasum -a 256 "$RUNNER_TEMP/$name" | cut -d ' ' -f 1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$name"
+          cd "$(brew --repo kmmoonlightq/tools)"
+          gh auth setup-git
+          if ! git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            git switch -c "$branch"
+            brew bump-formula-pr --write-only --version="$version" --url="$url" --sha256="$sha" "$formula"
+            git add Formula/koala.rb
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "koala $version"
+            git push origin "$branch"
+          fi
+          echo "Update the Apple Silicon binary and its SHA-256 for Koala $version." > "$RUNNER_TEMP/tap-pr.md"
+          gh pr create --repo "$tap" --head "$branch" --draft --title "koala $version" --body-file "$RUNNER_TEMP/tap-pr.md"

@@ -60,9 +60,20 @@ pub async fn list_model_names(connection: &Connection) -> Result<Vec<String>, Ll
         .await?)
 }
 
-fn request(messages: &[Message], tools: Option<&[Tool]>) -> Result<ChatRequest, LlmError> {
+fn request(
+    cache_prefix: bool,
+    messages: &[Message],
+    tools: Option<&[Tool]>,
+) -> Result<ChatRequest, LlmError> {
     let mut converted = Vec::with_capacity(messages.len());
-    for message in messages {
+    let history_end = messages.iter().rposition(|m| {
+        m.role != "system"
+            && !m.has_runtime_context
+            && (m.content.as_ref().is_some_and(|t| !t.is_empty())
+                || !m.images.is_empty()
+                || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()))
+    });
+    for (index, message) in messages.iter().enumerate() {
         let mut parts = Vec::new();
         for signature in &message.thought_signatures {
             parts.push(ContentPart::ThoughtSignature(signature.clone()));
@@ -96,7 +107,7 @@ fn request(messages: &[Message], tools: Option<&[Tool]>) -> Result<ChatRequest, 
                 }));
             }
         }
-        if message.role == "tool" {
+        let converted_message = if message.role == "tool" {
             let id = message
                 .tool_call_id
                 .as_deref()
@@ -114,16 +125,23 @@ fn request(messages: &[Message], tools: Option<&[Tool]>) -> Result<ChatRequest, 
             if let Some(name) = name {
                 response = response.with_fn_name(name);
             }
-            converted.push(ChatMessage::tool(response));
+            ChatMessage::tool(response)
         } else {
             let content = MessageContent::from_parts(parts);
-            converted.push(match message.role.as_str() {
+            match message.role.as_str() {
                 "system" => ChatMessage::system(content),
                 "user" => ChatMessage::user(content),
                 "assistant" => ChatMessage::assistant(content),
                 role => return Err(LlmError::Stream(format!("unknown message role: {role}"))),
-            });
-        }
+            }
+        };
+        converted.push(
+            if cache_prefix && (message.role == "system" || history_end == Some(index)) {
+                converted_message.with_options(genai::chat::CacheControl::Ephemeral)
+            } else {
+                converted_message
+            },
+        );
     }
     let mut request = ChatRequest::new(converted);
     if let Some(tools) = tools {
@@ -186,7 +204,7 @@ pub async fn chat(
     let response = client(connection)?
         .exec_chat(
             ModelIden::new(kind(connection)?, model.to_owned()),
-            request(messages, tools)?,
+            request(kind(connection)? == AdapterKind::Anthropic, messages, tools)?,
             Some(&options(connection, effort)),
         )
         .await?;
@@ -240,7 +258,7 @@ pub async fn chat_stream(
     let response = client(connection)?
         .exec_chat_stream(
             ModelIden::new(kind(connection)?, model.to_owned()),
-            request(messages, tools)?,
+            request(kind(connection)? == AdapterKind::Anthropic, messages, tools)?,
             Some(&options(connection, effort)),
         )
         .await?;
@@ -340,7 +358,8 @@ mod tests {
                 arguments: "{}".into(),
             },
         }]);
-        let request = request(&[assistant, Message::tool("call-1", "result")], None).unwrap();
+        let request =
+            request(false, &[assistant, Message::tool("call-1", "result")], None).unwrap();
         assert!(request.messages[0].content.iter().any(
             |part| matches!(part, ContentPart::ThoughtSignature(value) if value == "signed-thought")
         ));

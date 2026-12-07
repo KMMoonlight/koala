@@ -1,16 +1,32 @@
 use futures_util::StreamExt;
 use koala_llm::{DeltaAggregator, LlmClient, Message};
 use std::collections::HashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 async fn serve_once(response: &'static str) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut bytes = vec![0; 8192];
-        let n = socket.read(&mut bytes).await.unwrap();
-        let request = String::from_utf8_lossy(&bytes[..n]).into_owned();
+        let mut reader = BufReader::new(&mut socket);
+        let mut request = String::new();
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+            request.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).await.unwrap();
+        request.push_str(std::str::from_utf8(&bytes).unwrap());
         socket
             .write_all(
                 format!(
@@ -40,9 +56,30 @@ async fn anthropic_login_uses_native_messages_api_with_the_saved_key() {
     )
     .unwrap();
 
-    let answer = client.chat(&[Message::user("hi")], None).await.unwrap();
+    let mut per_request = Message::user("question with runtime data");
+    per_request.has_runtime_context = true;
+    let answer = client
+        .chat(
+            &[
+                Message::system("Stable prefix"),
+                Message::user("hi"),
+                Message::assistant("earlier reply"),
+                per_request,
+            ],
+            None,
+        )
+        .await
+        .unwrap();
     let request = server.await.unwrap();
     assert_eq!(answer.content.as_deref(), Some("hello"));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(payload["system"][0]["text"], "Stable prefix");
+    let history = &payload["messages"][1]["content"][0];
+    assert_eq!(history["text"], "earlier reply");
+    assert_eq!(history["cache_control"]["type"], "ephemeral");
+    assert!(!payload["messages"][2].to_string().contains("cache_control"));
     assert!(request.starts_with("POST /v1/messages HTTP/1.1"));
     assert!(
         request

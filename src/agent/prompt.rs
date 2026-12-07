@@ -17,56 +17,97 @@ pub struct PromptResources {
 
 impl PromptResources {
     pub fn load(cwd: PathBuf, global: Option<&Path>) -> Result<Self, AgentError> {
-        let project = cwd.join(".koala");
+        Self::load_trusted(cwd, global, None)
+    }
+
+    pub fn load_trusted(
+        cwd: PathBuf,
+        global: Option<&Path>,
+        trusted: Option<&Path>,
+    ) -> Result<Self, AgentError> {
         let mut resources = Self {
-            custom: preferred_file(&project, global, "SYSTEM.md")?,
-            append: preferred_file(&project, global, "APPEND_SYSTEM.md")?,
-            cwd,
+            cwd: cwd.clone(),
             ..Default::default()
         };
-        let mut directories: Vec<_> = resources.cwd.ancestors().map(Path::to_path_buf).collect();
-        directories.reverse();
         if let Some(global) = global {
-            directories.retain(|directory| directory != global);
-            directories.insert(0, global.to_path_buf());
+            resources.custom = optional_file(&global.join("SYSTEM.md"))?;
+            resources.append = optional_file(&global.join("APPEND_SYSTEM.md"))?;
+            resources.add_directory(global, global)?;
         }
-        for directory in directories {
-            // At each level take the first instruction file, rather than
-            // duplicating the same rules in AGENTS.md and CLAUDE.md.
-            for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
-                let path = directory.join(name);
-                if let Some(content) = optional_file(&path)? {
-                    resources.project_context.push((path, content));
-                    break;
+        if let Some(root) = trusted {
+            let cwd = cwd.canonicalize()?;
+            let root = root.canonicalize()?;
+            if cwd.starts_with(&root) {
+                let mut ancestors: Vec<_> = cwd
+                    .ancestors()
+                    .take_while(|p| p.starts_with(&root))
+                    .collect();
+                ancestors.reverse();
+                for directory in ancestors {
+                    resources.add_directory(directory, &root)?;
+                }
+                for name in ["SYSTEM.md", "APPEND_SYSTEM.md"] {
+                    let path = cwd.join(".koala").join(name);
+                    if let Some(content) = within_root(&path, &root)? {
+                        resources.project_context.push((path, content));
+                    }
                 }
             }
         }
         Ok(resources)
     }
+
+    fn add_directory(&mut self, dir: &Path, root: &Path) -> Result<(), AgentError> {
+        for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
+            let path = dir.join(name);
+            if let Some(content) = within_root(&path, root)? {
+                self.project_context.push((path, content));
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn within_root(path: &Path, root: &Path) -> Result<Option<String>, AgentError> {
+    match path.canonicalize() {
+        Ok(actual) if actual.starts_with(root.canonicalize()?) => optional_file(&actual),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn optional_file(path: &Path) -> Result<Option<String>, AgentError> {
-    match std::fs::read_to_string(path) {
+    use std::io::Read;
+    let read = || -> std::io::Result<String> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::other("expected a regular instruction file"));
+        }
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(65537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 {
+            bytes.truncate(65536);
+            let end = match std::str::from_utf8(&bytes) {
+                Ok(_) => bytes.len(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(e) => return Err(std::io::Error::other(e)),
+            };
+            let mut text =
+                String::from_utf8(bytes[..end].to_vec()).map_err(std::io::Error::other)?;
+            text.push_str("\n[Koala: instruction file truncated at 64 KiB]");
+            return Ok(text);
+        }
+        String::from_utf8(bytes).map_err(std::io::Error::other)
+    };
+    match read() {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(AgentError::Io {
             path: path.display().to_string(),
             source,
         }),
-    }
-}
-
-fn preferred_file(
-    project: &Path,
-    global: Option<&Path>,
-    name: &str,
-) -> Result<Option<String>, AgentError> {
-    if let Some(content) = optional_file(&project.join(name))? {
-        return Ok(Some(content));
-    }
-    match global {
-        Some(global) => optional_file(&global.join(name)),
-        None => Ok(None),
     }
 }
 
@@ -296,23 +337,49 @@ mod tests {
         ] {
             std::fs::write(path, content).unwrap();
         }
-        let resources = PromptResources::load(cwd.clone(), Some(&global)).unwrap();
-        assert_eq!(resources.custom.as_deref(), Some("project role"));
-        assert_eq!(resources.append.as_deref(), Some("project extra"));
+        let resources =
+            PromptResources::load_trusted(cwd.clone(), Some(&global), Some(&root.join("project")))
+                .unwrap();
+        assert_eq!(resources.custom.as_deref(), Some("global role"));
+        assert_eq!(resources.append.as_deref(), Some("global extra"));
         let contexts: Vec<_> = resources
             .project_context
             .iter()
-            .filter(|(path, _)| path.starts_with(&root))
             .map(|(_, content)| content.as_str())
             .collect();
-        assert_eq!(contexts, ["global rules", "parent rules", "child override"]);
+        assert_eq!(
+            contexts,
+            [
+                "global rules",
+                "parent rules",
+                "child override",
+                "project role",
+                "project extra"
+            ]
+        );
+        let untrusted = PromptResources::load(cwd.clone(), Some(&global)).unwrap();
+        assert_eq!(untrusted.project_context.len(), 1);
+        assert_eq!(untrusted.project_context[0].1, "global rules");
         std::fs::remove_file(cwd.join(".koala/SYSTEM.md")).unwrap();
         std::fs::remove_file(cwd.join(".koala/APPEND_SYSTEM.md")).unwrap();
-        let resources = PromptResources::load(cwd.clone(), Some(&global)).unwrap();
+        let resources =
+            PromptResources::load_trusted(cwd.clone(), Some(&global), Some(&root.join("project")))
+                .unwrap();
         assert_eq!(resources.custom.as_deref(), Some("global role"));
         assert_eq!(resources.append.as_deref(), Some("global extra"));
         std::fs::write(cwd.join(".koala/SYSTEM.md"), [0xff]).unwrap();
-        assert!(PromptResources::load(cwd, Some(&global)).is_err());
+        assert!(
+            PromptResources::load_trusted(cwd.clone(), Some(&global), Some(&root.join("project")))
+                .is_err()
+        );
+        std::fs::write(cwd.join(".koala/SYSTEM.md"), "中".repeat(22000)).unwrap();
+        assert!(
+            PromptResources::load_trusted(cwd, Some(&global), Some(&root.join("project")))
+                .unwrap()
+                .project_context
+                .iter()
+                .any(|(_, text)| text.ends_with("[Koala: instruction file truncated at 64 KiB]"))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

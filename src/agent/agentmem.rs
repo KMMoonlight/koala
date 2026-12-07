@@ -52,10 +52,12 @@ pub struct Entry {
 
 impl Entry {
     pub fn expired(&self) -> bool {
-        self.note
-            .expires_on
-            .as_deref()
-            .is_some_and(|date| date <= chrono::Utc::now().format("%Y-%m-%d").to_string().as_str())
+        self.note.expires_on.as_deref().is_some_and(|date| {
+            date <= jiff::Timestamp::now()
+                .strftime("%Y-%m-%d")
+                .to_string()
+                .as_str()
+        })
     }
 }
 
@@ -130,9 +132,10 @@ impl Note {
             ));
         }
         if let Some(date) = &self.expires_on {
-            let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            let parsed = date
+                .parse::<jiff::civil::Date>()
                 .map_err(|_| invalid("expires_on must be YYYY-MM-DD"))?;
-            if parsed.format("%Y-%m-%d").to_string() != *date {
+            if parsed.to_string() != *date {
                 return Err(invalid("expires_on must be YYYY-MM-DD"));
             }
         }
@@ -219,8 +222,8 @@ impl AgentMemory {
             if (entry.note.scope == Scope::Project) != entry.project.is_some()
                 || entry.project.as_ref().is_some_and(|p| !p.is_absolute())
                 || entry.source.trim().is_empty()
-                || chrono::DateTime::parse_from_rfc3339(&entry.created_at).is_err()
-                || chrono::DateTime::parse_from_rfc3339(&entry.updated_at).is_err()
+                || entry.created_at.parse::<jiff::Timestamp>().is_err()
+                || entry.updated_at.parse::<jiff::Timestamp>().is_err()
                 || !keys.insert((entry.project.clone(), entry.note.key.clone()))
             {
                 return Err(invalid(
@@ -345,7 +348,7 @@ impl AgentMemory {
                         && normalized(&e.note.details) == normalized(&note.details)
                 })
             });
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = jiff::Timestamp::now().to_string();
             if let Some(index) = index {
                 let entry = &mut store.entries[index];
                 note.key = entry.note.key.clone();

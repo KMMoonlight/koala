@@ -146,6 +146,7 @@ keys!(
     GraphLegend,
     GraphSearch,
     CmdTasks,
+    CmdMcp,
     CmdTodos,
     CmdSkills,
     CmdCompact,
@@ -158,6 +159,7 @@ keys!(
     ProgressToolCall,
     ProgressToolResult,
     StatusGenerating,
+    StatusRetrying,
     StatusRunningTool,
     StatusProcessing,
     StatusAwaitingApproval,
@@ -394,6 +396,10 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
             "暂无匹配的执行节点。旧会话未记录 graph 数据。",
         ),
         GraphSearch => ("Search", "搜索"),
+        CmdMcp => (
+            "MCP status or /mcp reconnect SERVER",
+            "查看 MCP 状态，或 /mcp reconnect 服务名 重连",
+        ),
         CmdTasks => ("View and stop background tasks", "查看、停止后台任务"),
         CmdTodos => ("Open the full todo list", "打开完整 Todo 列表"),
         CmdSkills => ("List loaded skills", "列出已加载 skills"),
@@ -416,6 +422,7 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
 
         ProgressToolCall => ("\nTool {name}({summary})\n", "\n工具 {name}({summary})\n"),
         ProgressToolResult => ("\nResult: {output}\n", "\n结果：{output}\n"),
+        StatusRetrying => ("Retrying model request", "正在重试模型请求"),
         StatusGenerating => ("Generating", "正在生成"),
         StatusRunningTool => ("Running {name}", "正在执行 {name}"),
         StatusProcessing => ("Processing results", "正在处理结果"),
@@ -522,8 +529,8 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
             "自动编辑工作区文件；Shell 命令和外部写入仍可能需审批",
         ),
         PermNeverDesc => (
-            "Run automatically except explicitly denied tools",
-            "自动执行，但仍遵守明确的 deny 禁止规则",
+            "Run automatically; protected file paths require approval and deny rules apply",
+            "自动执行普通操作，受保护路径需确认，deny 规则始终优先",
         ),
 
         TaskRunning => ("running", "进行中"),

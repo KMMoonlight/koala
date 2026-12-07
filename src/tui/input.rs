@@ -16,6 +16,7 @@ pub(super) const COMMANDS: &[(&str, Key)] = &[
     ("permissions", Key::CmdPermissions),
     ("effort", Key::CmdEffort),
     ("tasks", Key::CmdTasks),
+    ("mcp", Key::CmdMcp),
     ("todos", Key::CmdTodos),
     ("skills", Key::CmdSkills),
     ("compact", Key::CmdCompact),

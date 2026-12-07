@@ -24,6 +24,8 @@ struct GlobArgs {
     limit: Option<NonZeroUsize>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    no_ignore: bool,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +37,8 @@ struct GrepArgs {
     limit: Option<NonZeroUsize>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    no_ignore: bool,
     #[serde(default)]
     literal: bool,
     #[serde(default)]
@@ -76,6 +80,32 @@ fn pattern(text: &str) -> Result<Pattern, String> {
         return Err("pattern must not be empty".into());
     }
     Pattern::new(text).map_err(|e| format!("invalid glob: {e}"))
+}
+
+fn directory_rules(
+    dir: &std::path::Path,
+    result: &mut SearchResult,
+) -> Option<ignore::gitignore::Gitignore> {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    let mut found = false;
+    for name in [".gitignore", ".ignore"] {
+        let path = dir.join(name);
+        if std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES as u64)
+        {
+            if let Some(error) = builder.add(&path) {
+                result.warn(error.to_string());
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return None;
+    }
+    builder
+        .build()
+        .map_err(|error| result.warn(error.to_string()))
+        .ok()
 }
 
 fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
@@ -120,6 +150,23 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
         .max_depth(64)
         .max_open(65)
         .into_iter();
+    let mut rules = Vec::new();
+    if !args.no_ignore
+        && let Some(repo) = root.ancestors().find(|dir| dir.join(".git").exists())
+    {
+        let mut parents: Vec<_> = root
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(repo))
+            .collect();
+        parents.reverse();
+        rules.extend(
+            parents
+                .into_iter()
+                .filter_map(|dir| directory_rules(dir, &mut result)),
+        );
+    }
+    let mut protected_entries = 0;
     let mut visited = 0;
     'entries: while let Some(entry) = walker.next() {
         if visited == MAX_ENTRIES || scanned_bytes >= MAX_SCAN_BYTES {
@@ -134,9 +181,24 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
                 continue;
             }
         };
+        rules.retain(|rule| entry.path().starts_with(rule.path()));
         if entry.depth() > 0 {
+            let ignored = rules
+                .iter()
+                .rev()
+                .map(|rule| rule.matched(entry.path(), entry.file_type().is_dir()))
+                .find(|matched| !matched.is_none())
+                .is_some_and(|matched| matched.is_ignore());
             let name = entry.file_name().to_string_lossy();
-            if name == ".git"
+            let protected = super::catalog::protected_directory(entry.path(), false)
+                || (!entry.file_type().is_dir()
+                    && super::catalog::protected_filename(entry.path(), false));
+            if protected {
+                protected_entries += 1;
+                result.skipped_files += 1;
+            }
+            if ignored
+                || protected
                 || (!args.hidden && name.starts_with('.'))
                 || (entry.file_type().is_dir()
                     && matches!(name.as_ref(), "node_modules" | "target"))
@@ -146,6 +208,12 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
                 }
                 continue;
             }
+        }
+        if !args.no_ignore
+            && entry.file_type().is_dir()
+            && let Some(rule) = directory_rules(entry.path(), &mut result)
+        {
+            rules.push(rule);
         }
         if entry.file_type().is_dir() && entry.depth() == 64 {
             result.truncated = true;
@@ -204,6 +272,11 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
             }
         }
     }
+    if protected_entries > 0 {
+        result.warnings.push(format!(
+            "Skipped {protected_entries} entries due to sensitive path rules."
+        ));
+    }
     if result.truncated {
         result.warnings.push("Results incomplete: narrow path/pattern/glob or raise limit (maximum 1000). Scan and output budgets also apply.".into());
     }
@@ -221,6 +294,7 @@ async fn run(args: Value, grep: bool) -> ToolResult {
                     path: args.path.clone(),
                     limit: args.limit,
                     hidden: args.hidden,
+                    no_ignore: args.no_ignore,
                 },
                 Some(args),
             )
@@ -242,6 +316,7 @@ async fn run(args: Value, grep: bool) -> ToolResult {
 fn schema(grep: bool) -> Value {
     let mut value = json!({"type":"object","properties":{
         "pattern":{"type":"string","minLength":1},
+        "no_ignore":{"type":"boolean","description":"Include paths excluded by .gitignore or .ignore; default false"},
         "path":{"type":"string","description":"Root directory or regular file; default cwd. Supports ~/"},
         "limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum results; default 200"},
         "hidden":{"type":"boolean","description":"Include dotfiles/directories; default false"}
@@ -261,7 +336,7 @@ impl Tool for Glob {
         "glob"
     }
     fn description(&self) -> &str {
-        "Find regular files by root-relative glob (*, **, ?, []). Use **/* to list recursively. No shell. Skips symlinks, .git, node_modules, target and (unless hidden=true) dotfiles. Does not apply .gitignore. JSON results with truncation/skipped diagnostics. Bounded to 20,000 entries, depth 64, 32 KiB results."
+        "Find regular files by root-relative glob (*, **, ?, []). Use **/* to list recursively. No shell. Skips symlinks, .git, node_modules, target and (unless hidden=true) dotfiles. Respects .gitignore and .ignore. JSON results with truncation/skipped diagnostics. Bounded to 20,000 entries, depth 64, 32 KiB results."
     }
     fn prompt_snippet(&self, lang: Lang) -> &str {
         match lang {
@@ -296,7 +371,7 @@ impl Tool for Grep {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search UTF-8 files line-by-line using Rust regex (or literal=true). JSON results contain absolute path, 1-based line and text. Same traversal exclusions as glob; no .gitignore support. Skips binary/non-UTF-8 and files above 2 MiB; scans at most 64 MiB, 20,000 entries, depth 64; returns at most 32 KiB results with truncation/skipped diagnostics. No shell."
+        "Search UTF-8 files line-by-line using Rust regex (or literal=true). JSON results contain absolute path, 1-based line and text. Same traversal exclusions as glob; respects .gitignore and .ignore. Skips binary/non-UTF-8 and files above 2 MiB; scans at most 64 MiB, 20,000 entries, depth 64; returns at most 32 KiB results with truncation/skipped diagnostics. No shell."
     }
     fn prompt_snippet(&self, lang: Lang) -> &str {
         match lang {
@@ -329,6 +404,65 @@ impl Tool for Grep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_sources_are_searchable_and_excluded_credentials_are_counted() {
+        let root =
+            std::env::temp_dir().join(format!("koala-search-sensitive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("credentials")).unwrap();
+        for name in [
+            "credentials/id_allocator.rs",
+            ".env.example",
+            ".env.local",
+            "id_ed25519",
+        ] {
+            std::fs::write(root.join(name), "needle").unwrap();
+        }
+        for grep in [false, true] {
+            let args = GlobArgs {
+                path: Some(root.to_string_lossy().into()),
+                pattern: "**/*".into(),
+                hidden: true,
+                no_ignore: true,
+                limit: None,
+            };
+            let query = grep.then(|| serde_json::from_value(json!({"pattern":"needle"})).unwrap());
+            let result: Value = serde_json::from_str(&search(args, query).unwrap()).unwrap();
+            assert_eq!(result["results"].as_array().unwrap().len(), 2);
+            assert!(result["results"].to_string().contains("id_allocator.rs"));
+            assert!(result["results"].to_string().contains(".env.example"));
+            assert_eq!(result["skipped_files"], 2);
+            assert!(
+                result["warnings"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Skipped 2")
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_honors_nested_ignore_rules_and_explicit_override() {
+        let root = std::env::temp_dir().join(format!("koala-ignore-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(root.join("src/.ignore"), "!visible.log\n").unwrap();
+        for file in ["hidden.log", "visible.log"] {
+            std::fs::write(root.join("src").join(file), "test").unwrap();
+        }
+        let results = |no_ignore| {
+            run(
+                json!({"path": root,"pattern":"**/*.log","no_ignore":no_ignore}),
+                false,
+            )
+        };
+        let filtered = results(false).await.content;
+        assert!(filtered.contains("visible.log"));
+        assert!(!filtered.contains("hidden.log"));
+        assert!(results(true).await.content.contains("hidden.log"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn search_reports_skipped_files_and_oversized_results() {

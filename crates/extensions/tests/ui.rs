@@ -78,7 +78,8 @@ async fn ui_requires_opt_in_and_invalid_response_publishes_nothing() {
         extensions.hook(Stage::BeforeModel, serde_json::json!({})),
     )
     .await;
-    assert!(result.is_err());
+    assert!(result.is_ok());
+    assert_eq!(extensions.take_warnings().len(), 1);
     assert!(rx.try_recv().is_err());
 }
 
@@ -163,4 +164,51 @@ async fn invalid_tool_response_never_publishes_ui() {
     .await;
     assert!(rx.try_recv().is_err(), "invalid tool response changed UI");
     assert!(response.is_err());
+}
+
+#[tokio::test]
+async fn persistent_extension_reuses_its_worker_and_receives_only_requested_history() {
+    let root = std::env::temp_dir().join(format!("koala-worker-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("worker.py"),
+        r#"import json, sys
+for count, line in enumerate(sys.stdin, 1):
+    request = json.loads(line)
+    print(json.dumps({"context": str((count, len(request["payload"]["messages"])))}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("extension.toml"),
+        r#"api_version = 2
+name = "observer"
+command = ["python3", "worker.py"]
+persistent = true
+latest_message_only = true
+hooks = ["before_model"]
+"#,
+    )
+    .unwrap();
+    let extensions = load(
+        &ExtensionsConfig {
+            manifests: vec![root.join("extension.toml")],
+            ..Default::default()
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(!extensions.needs_full_history());
+    for expected in ["(1, 1)", "(2, 1)"] {
+        let response = extensions
+            .hook(
+                Stage::BeforeModel,
+                serde_json::json!({"messages":["old", "new"]}),
+            )
+            .await
+            .unwrap();
+        assert!(response.context.unwrap().contains(expected));
+    }
+    drop(extensions);
+    std::fs::remove_dir_all(root).unwrap();
 }

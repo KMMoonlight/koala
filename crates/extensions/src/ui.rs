@@ -24,19 +24,42 @@ pub fn current_context() -> RequestContext {
     CONTEXT.try_with(Clone::clone).unwrap_or_default()
 }
 
-pub(crate) struct Hosted(pub Arc<dyn Extension>);
+pub(crate) struct Hosted(
+    pub Arc<dyn Extension>,
+    pub Arc<std::sync::Mutex<std::collections::HashMap<String, u8>>>,
+);
 impl Hosted {
+    fn enabled(&self) -> Result<(), String> {
+        if self
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(self.name())
+            .copied()
+            .unwrap_or(0)
+            >= 3
+        {
+            return Err(format!(
+                "extension {0} is disabled; use /extensions enable {0}",
+                self.name()
+            ));
+        }
+        Ok(())
+    }
     fn response(
         &self,
         response: Response,
         stage: Option<Stage>,
         callback: bool,
     ) -> Result<Response, String> {
+        if let Some(reason) = &response.block {
+            if stage.is_some() {
+                return Ok(response);
+            }
+            return Err(format!("{} blocked: {reason}", self.name()));
+        }
         if !callback && stage.is_none() && response.content.is_none() {
             return Err("extension tool returned no content".into());
-        }
-        if let Some(reason) = &response.block {
-            return Err(format!("{} blocked: {reason}", self.name()));
         }
         if response
             .arguments
@@ -73,6 +96,15 @@ impl Hosted {
     }
 }
 impl Extension for Hosted {
+    fn connected(&self) -> bool {
+        self.0.connected()
+    }
+    fn needs_full_history(&self) -> bool {
+        self.0.needs_full_history()
+    }
+    fn subscribes(&self, stage: Stage) -> bool {
+        self.0.subscribes(stage)
+    }
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -86,15 +118,20 @@ impl Extension for Hosted {
         self.0.read_only(name)
     }
     fn hook<'a>(&'a self, stage: Stage, payload: &'a Value) -> ExtensionFuture<'a> {
-        Box::pin(
-            async move { self.response(self.0.hook(stage, payload).await?, Some(stage), false) },
-        )
+        Box::pin(async move {
+            self.enabled()?;
+            self.response(self.0.hook(stage, payload).await?, Some(stage), false)
+        })
     }
     fn execute<'a>(&'a self, name: &'a str, args: &'a Value) -> ExtensionFuture<'a> {
-        Box::pin(async move { self.response(self.0.execute(name, args).await?, None, false) })
+        Box::pin(async move {
+            self.enabled()?;
+            self.response(self.0.execute(name, args).await?, None, false)
+        })
     }
     fn ui_event<'a>(&'a self, event: &'a UiInputEvent) -> ExtensionFuture<'a> {
         Box::pin(async move {
+            self.enabled()?;
             if !self.ui_enabled() {
                 return Err("extension has not enabled UI".into());
             }

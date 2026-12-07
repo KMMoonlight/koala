@@ -22,6 +22,7 @@ async fn plan_agents_can_discover_search_and_read_without_shell() {
     for depth in [0, 1] {
         let catalog = ToolCatalog::build(depth, &agent.shared.extensions);
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,

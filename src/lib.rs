@@ -12,3 +12,5 @@ pub mod tui;
 
 #[cfg(test)]
 use koala_test_support as test_support;
+
+mod project_trust;

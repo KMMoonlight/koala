@@ -39,7 +39,7 @@ impl Default for BackgroundManager {
 
 impl BackgroundManager {
     pub fn for_session(&self, journal: super::work::Journal, saved: Vec<BgTask>) -> Self {
-        let mut tasks = self.inner.lock().unwrap();
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let existing = tasks
             .iter()
             .find(|t| t.journal.as_ref().is_some_and(|j| j.path == journal.path));
@@ -87,7 +87,7 @@ impl BackgroundManager {
     }
 
     pub fn task_page(&self, offset: usize, limit: usize) -> serde_json::Value {
-        let tasks = self.inner.lock().unwrap();
+        let tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let scoped: Vec<_> = tasks.iter().filter(|t| t.scope == self.scope).collect();
         let items: Vec<_> = scoped
             .iter()
@@ -105,7 +105,7 @@ impl BackgroundManager {
     }
 
     pub fn read_output(&self, id: usize, offset: usize) -> Result<serde_json::Value, String> {
-        let tasks = self.inner.lock().unwrap();
+        let tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let task = tasks
             .iter()
             .find(|t| t.scope == self.scope && t.session_id == id)
@@ -122,27 +122,17 @@ impl BackgroundManager {
             "output": &output[offset..end], "next_offset": (end < output.len()).then_some(end)}))
     }
 
-    fn changed(&self, tasks: &[ManagedTask]) {
-        let mut saved = std::collections::HashSet::new();
-        for task in tasks {
-            if saved.insert(task.scope)
-                && let Some(journal) = &task.journal
-                && let Err(error) = journal.tasks(
-                    tasks
-                        .iter()
-                        .filter(|t| t.scope == task.scope)
-                        .map(|t| {
-                            let mut view = t.view.clone();
-                            view.id = t.session_id;
-                            view
-                        })
-                        .collect(),
-                )
-            {
+    fn changed(&self, tasks: &[ManagedTask], id: usize) {
+        if let Some(task) = tasks.iter().find(|task| task.view.id == id)
+            && let Some(journal) = &task.journal
+        {
+            let mut view = task.view.clone();
+            view.id = task.session_id;
+            if let Err(error) = journal.task_update(view) {
                 self.errors
                     .lock()
-                    .unwrap()
-                    .push(format!("failed to persist background tasks: {error}"));
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("failed to persist background task: {error}"));
             }
         }
         self.count.send_replace(
@@ -154,7 +144,7 @@ impl BackgroundManager {
     }
 
     pub fn register(&self, kind: &str, description: &str) -> usize {
-        let mut tasks = self.inner.lock().unwrap();
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = tasks.iter().map(|t| t.view.id).max().unwrap_or(0) + 1;
         tasks.push(ManagedTask {
             session_id: id,
@@ -171,14 +161,14 @@ impl BackgroundManager {
             handle: None,
             journal: self.journal.clone(),
         });
-        self.changed(&tasks);
+        self.changed(&tasks, id);
         id
     }
 
     /// Attach before returning the task id to the caller. A fast task may have
     /// finished already; dropping its completed handle is then sufficient.
     pub fn attach(&self, id: usize, handle: JoinHandle<()>) {
-        let mut tasks = self.inner.lock().unwrap();
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.iter_mut().find(|t| t.view.id == id) {
             if task.view.status == BgStatus::Running {
                 task.handle = Some(handle);
@@ -191,7 +181,7 @@ impl BackgroundManager {
     }
 
     pub fn finish(&self, id: usize, success: bool, output: String) -> bool {
-        let mut tasks = self.inner.lock().unwrap();
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(task) = tasks.iter_mut().find(|t| t.view.id == id) else {
             return false;
         };
@@ -215,9 +205,9 @@ impl BackgroundManager {
         );
         self.notifications
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push((task.scope, notice));
-        self.changed(&tasks);
+        self.changed(&tasks, id);
         true
     }
 
@@ -225,7 +215,7 @@ impl BackgroundManager {
     /// been dropped and cannot continue side effects after acknowledgement.
     pub async fn stop(&self, id: usize) -> bool {
         let handle = {
-            let mut tasks = self.inner.lock().unwrap();
+            let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(task) = tasks.iter_mut().find(|t| t.view.id == id) else {
                 return false;
             };
@@ -236,23 +226,23 @@ impl BackgroundManager {
                 return false;
             };
             task.view.status = BgStatus::Stopping;
-            self.changed(&tasks);
+            self.changed(&tasks, id);
             handle
         };
         handle.abort();
         let _ = handle.await;
-        let mut tasks = self.inner.lock().unwrap();
+        let mut tasks = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.iter_mut().find(|t| t.view.id == id) {
             task.view.status = BgStatus::Stopped;
             task.view.elapsed_ms = task.started.elapsed().as_millis() as u64;
         }
-        self.changed(&tasks);
+        self.changed(&tasks, id);
         true
     }
 
     /// Keep notices for other sessions until the user returns to their owner.
     pub fn take_notifications(&self) -> Vec<String> {
-        let mut pending = self.notifications.lock().unwrap();
+        let mut pending = self.notifications.lock().unwrap_or_else(|e| e.into_inner());
         let mut selected = Vec::new();
         let mut other = Vec::new();
         for (scope, text) in pending.drain(..) {
@@ -267,7 +257,7 @@ impl BackgroundManager {
     }
 
     pub fn take_errors(&self) -> Vec<String> {
-        std::mem::take(&mut *self.errors.lock().unwrap())
+        std::mem::take(&mut *self.errors.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn subscribe_count(&self) -> tokio::sync::watch::Receiver<usize> {
@@ -277,7 +267,7 @@ impl BackgroundManager {
     pub fn list(&self) -> Vec<BgTask> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|t| {
                 let mut view = t.view.clone();

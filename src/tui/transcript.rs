@@ -163,6 +163,20 @@ impl Transcript {
         }
     }
 
+    pub(super) fn rewind_text(&mut self, mut bytes: usize) {
+        for entry in self.entries.iter_mut().rev() {
+            if bytes == 0 {
+                break;
+            }
+            if let EntryKind::Assistant(text) = entry {
+                let count = text.len().min(bytes);
+                text.truncate(text.len() - count);
+                bytes -= count;
+            }
+        }
+        self.changed();
+    }
+
     pub(super) fn append_text(&mut self, delta: String) {
         match self.entries.last_mut() {
             Some(EntryKind::Assistant(text)) if self.assistant_open => text.push_str(&delta),

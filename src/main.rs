@@ -124,6 +124,31 @@ async fn main() -> Result<()> {
                 Some(directory) => directory,
                 None => config::koala_dir()?.join("extensions"),
             };
+            use std::io::{IsTerminal, Write};
+            let spec: koala::extensions::Manifest =
+                toml::from_str(&std::fs::read_to_string(source.join("extension.toml"))?)?;
+            println!("Extension {:?}, tools:", spec.name);
+            for tool in &spec.tools {
+                println!(
+                    "  {:?}  {:?}  (declared read_only = {})",
+                    tool.name, tool.description, tool.read_only
+                );
+            }
+            println!(
+                "Installing copies files only. Enable the extension and grant read-only tools in your configuration."
+            );
+            if std::io::stdin().is_terminal() {
+                eprint!("Install this extension? [y/N] ");
+                std::io::stderr().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(
+                    answer.trim().to_ascii_lowercase().as_str(),
+                    "yes" | "y" | "是"
+                ) {
+                    return Ok(());
+                }
+            }
             let manifest =
                 koala::extensions::install(&source, &directory).map_err(anyhow::Error::msg)?;
             println!(

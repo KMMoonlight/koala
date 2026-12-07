@@ -1,14 +1,14 @@
 //! Text file tools. Mutations validate first and replace files atomically.
 use super::{Tool, ToolContext, ToolResult};
-use crate::agent::file_io::atomic_write;
+use crate::agent::file_io::atomic_write_checked;
 use crate::i18n::{self, Key, Lang};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 const MAX_READ_BYTES: usize = 32 * 1024;
@@ -16,6 +16,85 @@ const MAX_READ_LINES: usize = 2000;
 // Shared by foreground and background agents; an edit's read/validate/write is one operation.
 static MUTATIONS: Mutex<()> = Mutex::new(());
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Revision {
+    modified: std::time::SystemTime,
+    length: u64,
+    sha256: [u8; 32],
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl Revision {
+    fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        let mut hash = crate::agent::digest::Sha256::default();
+        std::io::copy(&mut file, &mut hash)?;
+        Self::from_metadata(meta, hash.finish())
+    }
+
+    fn from_metadata(meta: std::fs::Metadata, sha256: [u8; 32]) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            modified: meta.modified()?,
+            length: meta.len(),
+            sha256,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct FileVersions(Mutex<std::collections::HashMap<PathBuf, Revision>>);
+
+impl FileVersions {
+    fn publish(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+        let expected = self.0.lock().get(path).cloned();
+        let replace = path.try_exists().map_err(|e| e.to_string())?;
+        let check = || {
+            let current = match Revision::read(path) {
+                Ok(revision) => Some(revision),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if current != expected {
+                return Err(std::io::Error::other(
+                    "file is new to this session or has changed; read the file again before writing",
+                ));
+            }
+            Ok(())
+        };
+        check().map_err(|e| e.to_string())?;
+        atomic_write_checked(path, bytes, replace, check).map_err(|e| e.to_string())?;
+        // Use our own bytes, so an external change immediately after publication
+        // cannot silently become a revision the agent has read.
+        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let revision = std::fs::metadata(path).and_then(|meta| {
+            Revision::from_metadata(meta, digest.as_ref().try_into().expect("SHA-256 length"))
+        });
+        let mut seen = self.0.lock();
+        if seen.get(path) == expected.as_ref() {
+            match revision {
+                Ok(stamp) => {
+                    seen.insert(path.to_owned(), stamp);
+                }
+                Err(_) => {
+                    seen.remove(path);
+                }
+            }
+        }
+        Ok(())
+    }
+}
 pub struct Read;
 pub struct Edit;
 pub struct Write;
@@ -153,6 +232,41 @@ async fn read_file(args: ReadArgs) -> Result<String, String> {
     ))
 }
 
+async fn read_versioned(versions: &FileVersions, args: ReadArgs) -> Result<String, String> {
+    let requested = resolve_path(&args.path)?;
+    let path = match tokio::fs::canonicalize(&requested).await {
+        Ok(path) => path,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound
+                && let Some(path) = super::catalog::resolved_target(&requested)
+            {
+                // This read observed the deletion. A later write may create the
+                // file again, but cannot overwrite a concurrent recreation.
+                versions.0.lock().remove(&path);
+            }
+            return Err(error.to_string());
+        }
+    };
+    let stamp = async || -> Result<Revision, String> {
+        let file = path.clone();
+        tokio::task::spawn_blocking(move || Revision::read(&file))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    };
+    let before = stamp().await?;
+    let text = read_file(ReadArgs {
+        path: path.to_str().ok_or("invalid UTF-8 path")?.to_owned(),
+        ..args
+    })
+    .await?;
+    if stamp().await? != before {
+        return Err("file changed during read; read it again".into());
+    }
+    versions.0.lock().insert(path, before);
+    Ok(text)
+}
+
 fn apply_edits(original: &str, edits: &[Replacement]) -> Result<String, String> {
     if edits.is_empty() {
         return Err("edits must contain at least one replacement".into());
@@ -195,17 +309,20 @@ fn mutation_target(path: &str) -> Result<PathBuf, String> {
             }
             Ok(target)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            super::catalog::resolved_target(&path)
+                .ok_or_else(|| "cannot resolve target path".into())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
 
-fn edit_file(args: EditArgs) -> Result<String, String> {
-    let _guard = MUTATIONS.lock().map_err(|e| e.to_string())?;
+fn edit_file(versions: &FileVersions, args: EditArgs) -> Result<String, String> {
+    let _guard = MUTATIONS.lock();
     let path = mutation_target(&args.path)?;
     let original = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let updated = apply_edits(&original, &args.edits)?;
-    atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+    versions.publish(&path, updated.as_bytes())?;
     Ok(format!(
         "Updated {} ({} replacements)",
         path.display(),
@@ -213,12 +330,12 @@ fn edit_file(args: EditArgs) -> Result<String, String> {
     ))
 }
 
-fn write_file(args: WriteArgs) -> Result<String, String> {
-    let _guard = MUTATIONS.lock().map_err(|e| e.to_string())?;
+fn write_file(versions: &FileVersions, args: WriteArgs) -> Result<String, String> {
+    let _guard = MUTATIONS.lock();
     let path = mutation_target(&args.path)?;
     let parent = path.parent().ok_or("file has no parent directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    atomic_write(&path, args.content.as_bytes()).map_err(|e| e.to_string())?;
+    versions.publish(&path, args.content.as_bytes())?;
     Ok(format!(
         "Wrote {} bytes to {}",
         args.content.len(),
@@ -255,12 +372,13 @@ impl Tool for Read {
     }
     fn execute<'a>(
         &'a self,
-        _ctx: &'a mut ToolContext,
+        ctx: &'a mut ToolContext,
         args: Value,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        let versions = ctx.file_versions.clone();
         Box::pin(async move {
             match serde_json::from_value::<ReadArgs>(args) {
-                Ok(args) => result(read_file(args).await),
+                Ok(args) => result(read_versioned(&versions, args).await),
                 Err(e) => ToolResult::err(format!("invalid arguments: {e}")),
             }
         })
@@ -293,13 +411,14 @@ impl Tool for Edit {
     }
     fn execute<'a>(
         &'a self,
-        _ctx: &'a mut ToolContext,
+        ctx: &'a mut ToolContext,
         args: Value,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        let versions = ctx.file_versions.clone();
         Box::pin(async move {
             match serde_json::from_value::<EditArgs>(args) {
                 Ok(args) => result(
-                    tokio::task::spawn_blocking(move || edit_file(args))
+                    tokio::task::spawn_blocking(move || edit_file(&versions, args))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string())),
                 ),
@@ -327,13 +446,14 @@ impl Tool for Write {
     }
     fn execute<'a>(
         &'a self,
-        _ctx: &'a mut ToolContext,
+        ctx: &'a mut ToolContext,
         args: Value,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        let versions = ctx.file_versions.clone();
         Box::pin(async move {
             match serde_json::from_value::<WriteArgs>(args) {
                 Ok(args) => result(
-                    tokio::task::spawn_blocking(move || write_file(args))
+                    tokio::task::spawn_blocking(move || write_file(&versions, args))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string())),
                 ),
@@ -346,6 +466,13 @@ impl Tool for Write {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record_read(versions: &FileVersions, path: &std::path::Path) {
+        versions
+            .0
+            .lock()
+            .insert(path.canonicalize().unwrap(), Revision::read(path).unwrap());
+    }
 
     fn root() -> PathBuf {
         let path = std::env::temp_dir().join(format!("koala-files-{}", uuid::Uuid::new_v4()));
@@ -392,36 +519,115 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stale_and_unread_writes_preserve_external_edits() {
+        let root = root();
+        let path = root.join("file.txt");
+        let name = path.display().to_string();
+        let versions = FileVersions::default();
+        std::fs::write(&path, "original").unwrap();
+        let write = || {
+            write_file(
+                &versions,
+                WriteArgs {
+                    path: name.clone(),
+                    content: "new".into(),
+                },
+            )
+        };
+        assert!(write().is_err());
+        read_versioned(
+            &versions,
+            ReadArgs {
+                path: name.clone(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        std::fs::write(&path, "external change").unwrap();
+        assert!(write().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external change");
+        read_versioned(
+            &versions,
+            ReadArgs {
+                path: name.clone(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        write().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(write().is_err());
+        assert!(!path.exists());
+        let missing = read_versioned(
+            &versions,
+            ReadArgs {
+                path: name.clone(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await;
+        assert!(missing.is_err());
+        write().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn failed_batch_leaves_file_intact_and_write_creates_or_overwrites() {
         let root = root();
         let path = root.join("nested/file.txt");
+        let versions = FileVersions::default();
         let filename = path.to_string_lossy().to_string();
-        write_file(WriteArgs {
-            path: filename.clone(),
-            content: "alpha beta".into(),
-        })
+        write_file(
+            &versions,
+            WriteArgs {
+                path: filename.clone(),
+                content: "alpha beta".into(),
+            },
+        )
         .unwrap();
-        let error = edit_file(EditArgs {
-            path: filename.clone(),
-            edits: vec![
-                replacement("alpha", "changed"),
-                replacement("missing", "fail"),
-            ],
-        })
+        let error = edit_file(
+            &versions,
+            EditArgs {
+                path: filename.clone(),
+                edits: vec![
+                    replacement("alpha", "changed"),
+                    replacement("missing", "fail"),
+                ],
+            },
+        )
         .unwrap_err();
         assert!(error.contains("not found"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha beta");
-        edit_file(EditArgs {
-            path: filename.clone(),
-            edits: vec![replacement("alpha", "甲"), replacement("beta", "乙")],
-        })
+        edit_file(
+            &versions,
+            EditArgs {
+                path: filename.clone(),
+                edits: vec![replacement("alpha", "甲"), replacement("beta", "乙")],
+            },
+        )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "甲 乙");
-        write_file(WriteArgs {
-            path: filename,
-            content: String::new(),
-        })
+        edit_file(
+            &versions,
+            EditArgs {
+                path: filename.clone(),
+                edits: vec![replacement("甲", "next")],
+            },
+        )
+        .unwrap();
+        write_file(
+            &versions,
+            WriteArgs {
+                path: filename,
+                content: String::new(),
+            },
+        )
         .unwrap();
         assert!(std::fs::read(&path).unwrap().is_empty());
         assert_eq!(
@@ -550,10 +756,15 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
         let link = root.join("link");
         symlink(&path, &link).unwrap();
-        edit_file(EditArgs {
-            path: link.to_string_lossy().to_string(),
-            edits: vec![replacement("old", "new")],
-        })
+        let versions = FileVersions::default();
+        record_read(&versions, &path);
+        edit_file(
+            &versions,
+            EditArgs {
+                path: link.to_string_lossy().to_string(),
+                edits: vec![replacement("old", "new")],
+            },
+        )
         .unwrap();
         assert!(
             std::fs::symlink_metadata(&link)

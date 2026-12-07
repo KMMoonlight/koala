@@ -12,6 +12,7 @@ enum Approval {
     Always,
     Shell,
     WorkspaceEdit,
+    WorkspaceRead,
     Ask,
 }
 
@@ -45,19 +46,19 @@ static BUILTINS: &[Builtin] = &[
     Builtin {
         tool: &files::Read,
         plan_allowed: true,
-        approval: Approval::Always,
+        approval: Approval::WorkspaceRead,
         root_only: false,
     },
     Builtin {
         tool: &search::Glob,
         plan_allowed: true,
-        approval: Approval::Always,
+        approval: Approval::WorkspaceRead,
         root_only: false,
     },
     Builtin {
         tool: &search::Grep,
         plan_allowed: true,
-        approval: Approval::Always,
+        approval: Approval::WorkspaceRead,
         root_only: false,
     },
     Builtin {
@@ -221,23 +222,47 @@ impl ToolCatalog {
 
     /// Argument-rewriting hooks must run before this check.
     pub fn policy(&self, permissions: &Permissions, name: &str, args: &Value) -> Policy {
-        let automatic = self.find(name).is_some_and(|entry| match entry.approval {
+        use crate::config::PermissionMode;
+        let Some(entry) = self.find(name) else {
+            return permissions.check(name, false);
+        };
+        let mut require_confirmation = false;
+        let mode = permissions.mode();
+        let automatic = match entry.approval {
             Approval::Always => true,
             Approval::Ask => false,
-            Approval::WorkspaceEdit => {
-                permissions.mode() == crate::config::PermissionMode::AutoEdit
-                    && self.workspace.as_deref().is_some_and(|root| {
-                        args.get("path")
-                            .and_then(Value::as_str)
-                            .is_some_and(|path| workspace_edit(root, path))
-                    })
+            Approval::WorkspaceRead | Approval::WorkspaceEdit => {
+                let write = matches!(entry.approval, Approval::WorkspaceEdit);
+                let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                let path = files::resolve_path(raw).ok();
+                let target = path.as_deref().and_then(resolved_target);
+                let protected = path.iter().chain(target.iter()).any(|p| {
+                    protected_path(p, write)
+                        || (write && permissions.protected_write(self.workspace.as_deref(), p))
+                });
+                let inside = self
+                    .workspace
+                    .as_ref()
+                    .zip(target.as_ref())
+                    .is_some_and(|(root, p)| p.starts_with(root));
+                require_confirmation =
+                    protected || (!write && !inside && mode != PermissionMode::NeverAsk);
+                inside
+                    && (!write || (args.get("path").is_some() && mode == PermissionMode::AutoEdit))
             }
-            Approval::Shell => args
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(read_only_shell),
-        });
-        permissions.check(name, automatic)
+            Approval::Shell => {
+                let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+                let (safe, must_ask) = shell_read_policy(self.workspace.as_deref(), command, mode);
+                require_confirmation = must_ask;
+                safe
+            }
+        };
+        let policy = permissions.check(name, automatic);
+        if require_confirmation && policy == Policy::Allow {
+            Policy::Ask
+        } else {
+            policy
+        }
     }
 
     pub async fn execute(&self, ctx: &mut ToolContext<'_>, name: &str, args: Value) -> ToolResult {
@@ -263,55 +288,171 @@ impl ToolCatalog {
 
 /// Resolve symlinks in the nearest existing ancestor before allowing new files
 /// or directories. Broken links, traversal through missing parents and errors ask.
-fn workspace_edit(root: &std::path::Path, path: &str) -> bool {
-    let Ok(mut path) = files::resolve_path(path) else {
-        return false;
-    };
+pub(crate) fn resolved_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut path = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {
-                let Ok(mut target) = path.canonicalize() else {
-                    return false;
-                };
-                for component in missing.iter().rev() {
-                    target.push(component);
-                }
-                return target.starts_with(root);
+                let mut target = path.canonicalize().ok()?;
+                target.extend(missing.iter().rev());
+                return Some(target);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = path.file_name() else {
-                    return false;
-                };
-                missing.push(name.to_owned());
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(path.file_name()?.to_owned());
                 if !path.pop() {
-                    return false;
+                    return None;
                 }
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
+}
+
+pub(super) fn protected_path(path: &std::path::Path, write: bool) -> bool {
+    path.ancestors()
+        .any(|part| protected_directory(part, write))
+        || (protected_filename(path, write) && !path.is_dir())
+}
+
+pub(super) fn protected_directory(path: &std::path::Path, write: bool) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".ssh" | ".aws" | ".gnupg" | ".kube" | ".koala" | ".git"
+    ) || (write && matches!(name.as_str(), ".vscode" | ".github" | ".husky"))
+}
+
+pub(super) fn protected_filename(path: &std::path::Path, write: bool) -> bool {
+    let Some(filename) = path.file_name() else {
+        return false;
+    };
+    let name = filename.to_string_lossy().to_ascii_lowercase();
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|p| p.to_str());
+    matches!(
+        name.as_str(),
+        ".netrc"
+            | ".npmrc"
+            | ".git-credentials"
+            | "credentials.json"
+            | "id_rsa"
+            | "id_dsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | ".env"
+            | ".envrc"
+    ) || (name == "hosts.yml" && parent.is_some_and(|p| p.eq_ignore_ascii_case("gh")))
+        || (name.starts_with(".env.")
+            && !matches!(
+                name.as_str(),
+                ".env.example" | ".env.sample" | ".env.template"
+            ))
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || (write
+            && ((name.starts_with("agents") && name.ends_with(".md"))
+                || (matches!(name.as_str(), "config" | "config.toml")
+                    && parent.is_some_and(|p| p.eq_ignore_ascii_case(".cargo")))
+                || matches!(
+                    name.as_str(),
+                    "claude.md"
+                        | "build.rs"
+                        | "cargo.toml"
+                        | "makefile"
+                        | "package.json"
+                        | "conftest.py"
+                        | ".pre-commit-config.yaml"
+                        | "justfile"
+                        | "taskfile.yml"
+                        | "taskfile.yaml"
+                        | ".bashrc"
+                        | ".bash_profile"
+                        | ".bash_login"
+                        | ".zshrc"
+                        | ".zshenv"
+                        | ".zprofile"
+                        | ".profile"
+                )))
+}
+
+fn shell_read_policy(
+    root: Option<&std::path::Path>,
+    command: &str,
+    mode: crate::config::PermissionMode,
+) -> (bool, bool) {
+    let Some(words) = read_command_words(command) else {
+        return (false, false);
+    };
+    let mut options = true;
+    let mut safe = root.is_some();
+    let mut must_ask = false;
+    for word in words.iter().skip(1) {
+        if options && word == "--" {
+            options = false;
+            continue;
+        }
+        if options && word.starts_with('-') {
+            safe &= matches!(
+                word.as_str(),
+                "-l" | "-a"
+                    | "-la"
+                    | "-al"
+                    | "-h"
+                    | "-n"
+                    | "-c"
+                    | "-w"
+                    | "-s"
+                    | "-sh"
+                    | "-lh"
+                    | "-lhA"
+            );
+            continue;
+        }
+        // A named user's home is expanded by bash, but cannot be resolved by the file tools.
+        if word.starts_with('~') && word != "~" && !word.starts_with("~/") {
+            return (false, true);
+        }
+        let path = files::resolve_path(word).ok();
+        let target = path.as_deref().and_then(resolved_target);
+        let protected = path
+            .iter()
+            .chain(target.iter())
+            .any(|p| protected_path(p, false));
+        let inside = root
+            .zip(target.as_deref())
+            .is_some_and(|(root, p)| p.starts_with(root));
+        // Quoting changes tilde expansion in bash. Always ask before treating
+        // such a command as an automatically approved workspace read.
+        safe &= inside && !protected && !word.starts_with('~');
+        must_ask |= protected || (!inside && mode != crate::config::PermissionMode::NeverAsk);
+    }
+    (safe, must_ask)
 }
 
 /// Parse literal arguments, but leave shell evaluation and extensible commands
 /// to explicit approval. Reject expansion/operators even inside quotes so this
 /// classifier does not need to emulate shell evaluation.
-fn read_only_shell(command: &str) -> bool {
+fn read_command_words(command: &str) -> Option<Vec<String>> {
     if !command
         .chars()
-        .all(|c| c.is_alphanumeric() || " /._-\t\"'\\:@%,+=".contains(c))
+        .all(|c| c.is_alphanumeric() || " ~/._-\t\"'\\:@%,+=".contains(c))
     {
-        return false;
+        return None;
     }
-    let Some(words) = shlex::split(command) else {
-        return false;
-    };
+    let words = shlex::split(command)?;
     matches!(
         words.first().map(String::as_str),
         Some(
             "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "du" | "stat" | "basename" | "dirname"
         )
     )
+    .then_some(words)
 }
 
 #[cfg(test)]
@@ -377,6 +518,7 @@ mod tests {
         assert!(!names.iter().any(|name| name == "task"));
         let events = crate::agent::event::null_events();
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,
@@ -454,6 +596,120 @@ mod tests {
         );
         assert!(!child.plan_allowed("task"));
         assert_eq!(child.policy(&permissions, "task", &json!({})), Policy::Ask);
+    }
+
+    #[test]
+    fn sensitive_and_external_paths_request_approval() {
+        let catalog = ToolCatalog::build(0, &Extensions::default());
+        let root = catalog.workspace.as_ref().unwrap();
+        for mode in [
+            PermissionMode::AskWhenNeed,
+            PermissionMode::AutoEdit,
+            PermissionMode::NeverAsk,
+        ] {
+            let permissions = Permissions::new(&PermissionsConfig {
+                mode,
+                allow: vec!["read".into(), "write".into()],
+                ..Default::default()
+            });
+            assert_eq!(
+                catalog.policy(
+                    &permissions,
+                    "bash",
+                    &json!({"command":"cat ~/.koala/config.toml"})
+                ),
+                Policy::Ask
+            );
+            for name in ["read", "glob", "grep", "write"] {
+                assert_eq!(
+                    catalog.policy(&permissions, name, &json!({"path": root.join(".env")})),
+                    Policy::Ask
+                );
+            }
+            assert_eq!(
+                catalog.policy(
+                    &permissions,
+                    "edit",
+                    &json!({"path":root.join(".vscode/settings.json")})
+                ),
+                Policy::Ask
+            );
+            if mode != PermissionMode::NeverAsk {
+                assert_eq!(
+                    catalog.policy(
+                        &permissions,
+                        "read",
+                        &json!({"path":root.parent().unwrap().join("other.txt")})
+                    ),
+                    Policy::Ask
+                );
+                assert_eq!(
+                    catalog.policy(
+                        &permissions,
+                        "bash",
+                        &json!({"command":"tail -f README.md"})
+                    ),
+                    Policy::Ask
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sensitive_filenames_and_executable_configuration_are_scoped() {
+        use std::path::Path;
+        for path in [
+            "src/id_allocator.rs",
+            "pkg/id_gen/lib.rs",
+            "src/credentials/mod.rs",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "src/hosts.yml",
+        ] {
+            assert!(!protected_path(Path::new(path), false), "{path}");
+        }
+        for path in [
+            ".aws/credentials",
+            ".config/gh/hosts.yml",
+            "id_ed25519",
+            ".env.local",
+            "client.key",
+        ] {
+            assert!(protected_path(Path::new(path), false), "{path}");
+        }
+        for path in [
+            ".cargo/config",
+            ".cargo/config.toml",
+            "Cargo.toml",
+            "conftest.py",
+            ".pre-commit-config.yaml",
+            "justfile",
+            "Taskfile.yml",
+            "/home/example/.zshrc",
+        ] {
+            assert!(protected_path(Path::new(path), true), "{path}");
+            assert!(!protected_path(Path::new(path), false), "{path}");
+        }
+    }
+
+    #[test]
+    fn configured_protected_directories_require_confirmation_even_with_tool_grant() {
+        let catalog = ToolCatalog::build(0, &Extensions::default());
+        let permissions = Permissions::new(&PermissionsConfig {
+            mode: PermissionMode::AutoEdit,
+            allow: vec!["write".into()],
+            protected_paths: vec!["deploy".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            catalog.policy(&permissions, "write", &json!({"path":"deploy/release.yml"})),
+            Policy::Ask
+        );
+        assert_eq!(
+            catalog.policy(&permissions, "write", &json!({"path":"deploy-notes.txt"})),
+            Policy::Allow
+        );
     }
 
     #[test]
@@ -551,7 +807,7 @@ mod tests {
             "basename '/tmp/my file.txt'",
             "dirname /tmp/file",
         ] {
-            assert!(read_only_shell(command), "{command:?}");
+            assert!(read_command_words(command).is_some(), "{command:?}");
         }
         for command in [
             "cat 'unfinished",
@@ -563,7 +819,7 @@ mod tests {
             "git diff",
             "cat foo\nls",
         ] {
-            assert!(!read_only_shell(command), "{command:?}");
+            assert!(read_command_words(command).is_none(), "{command:?}");
         }
     }
 
@@ -587,7 +843,7 @@ mod tests {
             "sudo ls",
             "",
         ] {
-            assert!(!read_only_shell(command), "{command:?}");
+            assert!(read_command_words(command).is_none(), "{command:?}");
         }
         for command in [
             "pwd",
@@ -596,7 +852,7 @@ mod tests {
             "head -n 10 README.md",
             "wc -l README.md",
         ] {
-            assert!(read_only_shell(command), "{command}");
+            assert!(read_command_words(command).is_some(), "{command}");
         }
     }
 }

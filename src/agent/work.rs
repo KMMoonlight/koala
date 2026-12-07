@@ -1,18 +1,20 @@
 //! Durable work journal, separate from the conversation transcript.
 use super::{event::*, plan::TodoItem};
 use crate::llm::Message;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Trace {
     User(String),
     Text(String),
+    RewindText(usize),
     ToolStart {
         id: String,
         name: String,
@@ -34,6 +36,15 @@ enum Entry {
     PlanMode(bool),
     PermissionMode(crate::config::PermissionMode),
     Graph(super::graph::Event),
+    GraphAnnotation {
+        id: String,
+        key: String,
+        value: serde_json::Value,
+    },
+    ToolDefinitions {
+        hash: String,
+        tools: serde_json::Value,
+    },
     Trace(Trace),
     Context {
         messages: Vec<Message>,
@@ -45,6 +56,7 @@ enum Entry {
         todos: Vec<TodoItem>,
     },
     Tasks(Vec<TaskView>),
+    TaskUpdate(TaskView),
     Navigate {
         current: Option<String>,
         messages: Vec<Message>,
@@ -60,6 +72,7 @@ pub struct State {
     pub has_conversation: bool,
     pub navigated: bool,
     pub graph: super::graph::Graph,
+    pub tool_definitions: std::collections::HashMap<String, serde_json::Value>,
     pub messages: Vec<Message>,
     pub todos: Vec<TodoItem>,
     pub trace: Vec<Trace>,
@@ -74,6 +87,8 @@ pub struct Journal {
 
 #[derive(Debug)]
 struct Writer {
+    file: Option<fs::File>,
+    tool_hashes: std::collections::HashSet<String>,
     permission_mode_saved: bool,
     graph: super::graph::Graph,
     active: std::collections::HashSet<String>,
@@ -86,6 +101,8 @@ struct Writer {
 impl Default for Writer {
     fn default() -> Self {
         Self {
+            file: None,
+            tool_hashes: Default::default(),
             permission_mode_saved: false,
             graph: super::graph::Graph::default(),
             active: Default::default(),
@@ -95,6 +112,16 @@ impl Default for Writer {
             text: String::new(),
             last_flush: std::time::Instant::now(),
         }
+    }
+}
+
+fn journal_io<T>(work: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 
@@ -115,162 +142,226 @@ impl Journal {
     }
 
     pub fn load_at(&self, turn: Option<&str>, after: bool) -> Result<Option<State>, String> {
-        let mut writer = self.lock.lock().unwrap();
-        self.flush_text(&mut writer).map_err(|e| e.to_string())?;
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !metadata.is_file() {
-            return Err("work journal is not a regular file".into());
-        }
-        let file = fs::File::open(&self.path).map_err(|e| e.to_string())?;
-        file.lock_shared().map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(file);
-        let mut state = State::default();
-        let mut partial_text = String::new();
-        let mut value = Vec::new();
-        let mut line = 0;
-        let mut found = turn.is_none();
-        loop {
-            value.clear();
-            if reader
-                .read_until(b'\n', &mut value)
-                .map_err(|e| e.to_string())?
-                == 0
-            {
-                break;
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            self.flush_text(&mut writer).map_err(|e| e.to_string())?;
+            let metadata = match fs::symlink_metadata(&self.path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            if !metadata.is_file() {
+                return Err("work journal is not a regular file".into());
             }
-            // Only newline-terminated entries are committed; ignore crash tails.
-            if value.last() != Some(&b'\n') {
-                break;
-            }
-            line += 1;
-            let entry: Entry = serde_json::from_slice(&value)
-                .map_err(|e| format!("work journal line {line}: {e}"))?;
-            if let Entry::Graph(event) = &entry
-                && turn == Some(event.node.id.as_str())
-                && event.node.kind == super::graph::Kind::Turn
-                && !after
-            {
-                found = true;
-                break;
-            }
-            let stop_after = after
-                && matches!(&entry, Entry::Graph(event) if turn == Some(event.node.id.as_str()) && event.node.kind == super::graph::Kind::Turn && event.node.status != super::graph::Status::Running);
-            match entry {
-                Entry::PlanMode(mode) => state.plan_mode = Some(mode),
-                Entry::PermissionMode(mode) => state.permission_mode = Some(mode),
-                Entry::Graph(event) => {
-                    if event.version != 1 {
-                        return Err(format!("unsupported graph version {}", event.version));
-                    }
-                    state.graph.apply(event.node);
+            let file = fs::File::open(&self.path).map_err(|e| e.to_string())?;
+            file.lock_shared().map_err(|e| e.to_string())?;
+            let mut reader = BufReader::new(file);
+            let mut state = State::default();
+            let mut partial_text = String::new();
+            let mut value = Vec::new();
+            let mut line = 0;
+            let mut found = turn.is_none();
+            loop {
+                value.clear();
+                if reader
+                    .read_until(b'\n', &mut value)
+                    .map_err(|e| e.to_string())?
+                    == 0
+                {
+                    break;
                 }
-                Entry::Trace(trace) => {
-                    state.has_conversation |= matches!(trace, Trace::User(_) | Trace::Text(_));
-                    if let Trace::User(text) = &trace {
-                        if !partial_text.is_empty() {
-                            state
-                                .messages
-                                .push(Message::assistant(std::mem::take(&mut partial_text)));
+                // Only newline-terminated entries are committed; ignore crash tails.
+                if value.last() != Some(&b'\n') {
+                    break;
+                }
+                line += 1;
+                let entry: Entry = serde_json::from_slice(&value)
+                    .map_err(|e| format!("work journal line {line}: {e}"))?;
+                if let Entry::Graph(event) = &entry
+                    && turn == Some(event.node.id.as_str())
+                    && event.node.kind == super::graph::Kind::Turn
+                    && !after
+                {
+                    found = true;
+                    break;
+                }
+                let stop_after = after
+                    && matches!(&entry, Entry::Graph(event) if turn == Some(event.node.id.as_str()) && event.node.kind == super::graph::Kind::Turn && event.node.status != super::graph::Status::Running);
+                match entry {
+                    Entry::PlanMode(mode) => state.plan_mode = Some(mode),
+                    Entry::PermissionMode(mode) => state.permission_mode = Some(mode),
+                    Entry::ToolDefinitions { hash, tools } => {
+                        state.tool_definitions.insert(hash, tools);
+                    }
+                    Entry::GraphAnnotation { id, key, value } => {
+                        state.graph.annotate(&id, &key, value)?;
+                    }
+                    Entry::Graph(event) => {
+                        if event.version != 1 {
+                            return Err(format!("unsupported graph version {}", event.version));
                         }
-                        state.messages.push(Message::user(text));
+                        state.graph.apply(event.node);
                     }
-                    if let Trace::Text(text) = &trace {
-                        partial_text.push_str(text);
+                    Entry::Trace(Trace::RewindText(mut bytes)) => {
+                        let position = partial_text
+                            .len()
+                            .checked_sub(bytes)
+                            .ok_or("invalid text rewind")?;
+                        if !partial_text.is_char_boundary(position) {
+                            return Err("invalid text rewind boundary".into());
+                        }
+                        partial_text.truncate(position);
+                        for trace in state.trace.iter_mut().rev() {
+                            if bytes == 0 {
+                                break;
+                            }
+                            if let Trace::Text(text) = trace {
+                                let n = bytes.min(text.len());
+                                text.truncate(text.len() - n);
+                                bytes -= n;
+                            }
+                        }
                     }
-                    if let Trace::Todos(todos) = &trace {
-                        state.todos = todos.clone();
+                    Entry::Trace(trace) => {
+                        state.has_conversation |= matches!(trace, Trace::User(_) | Trace::Text(_));
+                        if let Trace::User(text) = &trace {
+                            if !partial_text.is_empty() {
+                                state
+                                    .messages
+                                    .push(Message::assistant(std::mem::take(&mut partial_text)));
+                            }
+                            state.messages.push(Message::user(text));
+                        }
+                        if let Trace::Text(text) = &trace {
+                            partial_text.push_str(text);
+                        }
+                        if let Trace::Todos(todos) = &trace {
+                            state.todos = todos.clone();
+                        }
+                        state.trace.push(trace);
                     }
-                    state.trace.push(trace);
-                }
-                Entry::Context { messages, todos } => {
-                    state.has_conversation = true;
-                    state.messages = messages;
-                    state.todos = todos;
-                    partial_text.clear();
-                }
-                Entry::ContextDelta {
-                    keep,
-                    messages,
-                    todos,
-                } => {
-                    state.has_conversation = true;
-                    if keep > state.messages.len() {
-                        return Err(format!("invalid context delta at line {line}"));
+                    Entry::Context { messages, todos } => {
+                        state.has_conversation = true;
+                        state.messages = messages;
+                        state.todos = todos;
+                        partial_text.clear();
                     }
-                    state.messages.truncate(keep);
-                    state.messages.extend(messages);
-                    state.todos = todos;
-                    partial_text.clear();
+                    Entry::ContextDelta {
+                        keep,
+                        messages,
+                        todos,
+                    } => {
+                        state.has_conversation = true;
+                        if keep > state.messages.len() {
+                            return Err(format!("invalid context delta at line {line}"));
+                        }
+                        state.messages.truncate(keep);
+                        state.messages.extend(messages);
+                        state.todos = todos;
+                        partial_text.clear();
+                    }
+                    Entry::Tasks(tasks) => state.tasks = tasks,
+                    Entry::TaskUpdate(task) => {
+                        if let Some(old) = state.tasks.iter_mut().find(|entry| entry.id == task.id)
+                        {
+                            *old = task;
+                        } else {
+                            state.tasks.push(task);
+                        }
+                    }
+                    Entry::Navigate {
+                        current,
+                        messages,
+                        todos,
+                        trace,
+                    } => {
+                        state.has_conversation = true;
+                        state.navigated = true;
+                        state.graph.current_turn = current;
+                        state.messages = messages;
+                        state.todos = todos;
+                        state.trace = trace;
+                        partial_text.clear();
+                    }
                 }
-                Entry::Tasks(tasks) => state.tasks = tasks,
-                Entry::Navigate {
-                    current,
-                    messages,
-                    todos,
-                    trace,
-                } => {
-                    state.has_conversation = true;
-                    state.navigated = true;
-                    state.graph.current_turn = current;
-                    state.messages = messages;
-                    state.todos = todos;
-                    state.trace = trace;
-                    partial_text.clear();
+                if stop_after {
+                    found = true;
+                    break;
                 }
             }
-            if stop_after {
-                found = true;
-                break;
+            // Never replay an unfinished tool invocation. Complete its protocol with
+            // an explicit unknown-outcome result so the next request remains valid.
+            let mut pending = Vec::new();
+            for message in &state.messages {
+                if let Some(calls) = &message.tool_calls {
+                    pending.extend(calls.iter().map(|c| c.id.clone()));
+                }
+                if let Some(id) = &message.tool_call_id {
+                    pending.retain(|p| p != id);
+                }
             }
-        }
-        // Never replay an unfinished tool invocation. Complete its protocol with
-        // an explicit unknown-outcome result so the next request remains valid.
-        let mut pending = Vec::new();
-        for message in &state.messages {
-            if let Some(calls) = &message.tool_calls {
-                pending.extend(calls.iter().map(|c| c.id.clone()));
+            for id in pending {
+                state.messages.push(Message::tool(
+                    id,
+                    "Execution interrupted; outcome unknown. Inspect state before retrying.",
+                ));
             }
-            if let Some(id) = &message.tool_call_id {
-                pending.retain(|p| p != id);
+            if !partial_text.is_empty() {
+                state.messages.push(Message::assistant(partial_text));
             }
-        }
-        for id in pending {
-            state.messages.push(Message::tool(
-                id,
-                "Execution interrupted; outcome unknown. Inspect state before retrying.",
-            ));
-        }
-        if !partial_text.is_empty() {
-            state.messages.push(Message::assistant(partial_text));
-        }
-        for node in &mut state.graph.nodes {
-            if node.status == super::graph::Status::Running && !writer.active.contains(&node.id) {
-                Arc::make_mut(node).status = super::graph::Status::Unknown;
+            for node in &mut state.graph.nodes {
+                if node.status == super::graph::Status::Running && !writer.active.contains(&node.id)
+                {
+                    Arc::make_mut(node).status = super::graph::Status::Unknown;
+                }
             }
-        }
-        if !found {
-            return Err("Turn not found in session journal".into());
-        }
-        if turn.is_none() {
-            writer.permission_mode_saved = state.permission_mode.is_some();
-            writer.graph = state.graph.clone();
-            writer.has_trace = !state.trace.is_empty();
-        }
-        Ok(Some(state))
+            if !found {
+                return Err("Turn not found in session journal".into());
+            }
+            if turn.is_none() {
+                writer.permission_mode_saved = state.permission_mode.is_some();
+                writer.graph = state.graph.clone();
+                writer.tool_hashes = state.tool_definitions.keys().cloned().collect();
+                writer.has_trace = !state.trace.is_empty();
+            }
+            Ok(Some(state))
+        })
     }
 
     fn append_locked(&self, writer: &mut Writer, mut entry: Entry) -> std::io::Result<()> {
-        fs::create_dir_all(self.path.parent().unwrap())?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&self.path)?;
+        let cached = writer.file.take().filter(|file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                file.metadata()
+                    .ok()
+                    .zip(fs::metadata(&self.path).ok())
+                    .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = file;
+                self.path.is_file()
+            }
+        });
+        let mut file = if let Some(file) = cached {
+            file
+        } else {
+            fs::create_dir_all(
+                self.path
+                    .parent()
+                    .ok_or_else(|| std::io::Error::other("missing journal directory"))?,
+            )?;
+            writer.context = None;
+            fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&self.path)?
+        };
         file.lock()?;
+        // An early error drops the owned handle, releasing the OS lock.
+
         let mut len = file.metadata()?.len();
         if len > 0 {
             file.seek(SeekFrom::End(-1))?;
@@ -324,6 +415,8 @@ impl Journal {
             file.set_len(len)?;
             return Err(error);
         }
+        file.unlock()?;
+        writer.file = Some(file);
         writer.permission_mode_saved |= matches!(entry, Entry::PermissionMode(_));
         writer.disk_len = len + bytes.len() as u64;
         writer.has_trace |= matches!(entry, Entry::Trace(_));
@@ -343,38 +436,44 @@ impl Journal {
     }
 
     fn append(&self, entry: Entry) -> std::io::Result<()> {
-        let mut writer = self.lock.lock().unwrap();
-        self.flush_text(&mut writer)?;
-        self.append_locked(&mut writer, entry)
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            self.flush_text(&mut writer)?;
+            self.append_locked(&mut writer, entry)
+        })
     }
 
     pub fn trace(&self, trace: Trace) -> std::io::Result<()> {
-        if let Trace::Text(text) = trace {
-            let mut writer = self.lock.lock().unwrap();
-            writer.text.push_str(&text);
-            // Batch stream fragments; tool/context boundaries and load flush too.
-            // An abrupt process crash can lose the most recent <4KB fragment.
-            if writer.text.len() >= 4096
-                || writer.last_flush.elapsed() >= std::time::Duration::from_millis(250)
-            {
-                self.flush_text(&mut writer)?;
+        journal_io(|| {
+            if let Trace::Text(text) = trace {
+                let mut writer = self.lock.lock();
+                writer.text.push_str(&text);
+                // Batch stream fragments; tool/context boundaries and load flush too.
+                // An abrupt process crash can lose the most recent <4KB fragment.
+                if writer.text.len() >= 4096
+                    || writer.last_flush.elapsed() >= std::time::Duration::from_millis(250)
+                {
+                    self.flush_text(&mut writer)?;
+                }
+                Ok(())
+            } else {
+                self.append(Entry::Trace(trace))
             }
-            Ok(())
-        } else {
-            self.append(Entry::Trace(trace))
-        }
+        })
     }
     /// Persist the initial mode once; never overwrite a concurrent mode switch.
     pub fn initialize_permission_mode(
         &self,
         mode: crate::config::PermissionMode,
     ) -> std::io::Result<()> {
-        let mut writer = self.lock.lock().unwrap();
-        if !writer.permission_mode_saved {
-            self.flush_text(&mut writer)?;
-            self.append_locked(&mut writer, Entry::PermissionMode(mode))?;
-        }
-        Ok(())
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            if !writer.permission_mode_saved {
+                self.flush_text(&mut writer)?;
+                self.append_locked(&mut writer, Entry::PermissionMode(mode))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn plan_mode(&self, mode: bool) -> std::io::Result<()> {
@@ -396,53 +495,107 @@ impl Journal {
         })
     }
     pub fn navigate(&self, current: Option<String>, state: &State) -> std::io::Result<()> {
-        let mut writer = self.lock.lock().unwrap();
-        self.flush_text(&mut writer)?;
-        self.append_locked(
-            &mut writer,
-            Entry::Navigate {
-                current: current.clone(),
-                messages: state.messages.clone(),
-                todos: state.todos.clone(),
-                trace: state.trace.clone(),
-            },
-        )?;
-        writer.context = None;
-        writer.has_trace = !state.trace.is_empty();
-        writer.graph.current_turn = current;
-        Ok(())
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            self.flush_text(&mut writer)?;
+            self.append_locked(
+                &mut writer,
+                Entry::Navigate {
+                    current: current.clone(),
+                    messages: state.messages.clone(),
+                    todos: state.todos.clone(),
+                    trace: state.trace.clone(),
+                },
+            )?;
+            writer.context = None;
+            writer.has_trace = !state.trace.is_empty();
+            writer.graph.current_turn = current;
+            Ok(())
+        })
+    }
+
+    pub fn tool_definitions(&self, tools: &[crate::llm::Tool]) -> std::io::Result<String> {
+        let hash = super::digest::json_hash(&tools)?;
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            if !writer.tool_hashes.contains(&hash) {
+                self.flush_text(&mut writer)?;
+                self.append_locked(
+                    &mut writer,
+                    Entry::ToolDefinitions {
+                        hash: hash.clone(),
+                        tools: serde_json::to_value(tools)?,
+                    },
+                )?;
+                writer.tool_hashes.insert(hash.clone());
+            }
+            Ok(hash)
+        })
+    }
+
+    pub fn graph_annotation(
+        &self,
+        id: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::io::Result<()> {
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            if writer.graph.get(id).is_none() {
+                return Err(std::io::Error::other(format!("unknown graph node {id}")));
+            }
+            self.flush_text(&mut writer)?;
+            self.append_locked(
+                &mut writer,
+                Entry::GraphAnnotation {
+                    id: id.into(),
+                    key: key.into(),
+                    value: value.clone(),
+                },
+            )?;
+            writer
+                .graph
+                .annotate(id, key, value)
+                .map_err(std::io::Error::other)
+        })
     }
 
     pub fn graph_node(&self, node: super::graph::Node) -> std::io::Result<()> {
-        let mut writer = self.lock.lock().unwrap();
-        self.flush_text(&mut writer)?;
-        self.append_locked(
-            &mut writer,
-            Entry::Graph(super::graph::Event {
-                version: 1,
-                id: uuid::Uuid::new_v4().to_string(),
-                node: node.clone(),
-            }),
-        )?;
-        if node.status == super::graph::Status::Running {
-            writer.active.insert(node.id.clone());
-        } else {
-            writer.active.remove(&node.id);
-        }
-        writer.graph.apply(node);
-        Ok(())
+        journal_io(|| {
+            let mut writer = self.lock.lock();
+            self.flush_text(&mut writer)?;
+            self.append_locked(
+                &mut writer,
+                Entry::Graph(super::graph::Event {
+                    version: 1,
+                    id: uuid::Uuid::new_v4().to_string(),
+                    node: node.clone(),
+                }),
+            )?;
+            if node.status == super::graph::Status::Running {
+                writer.active.insert(node.id.clone());
+            } else {
+                writer.active.remove(&node.id);
+            }
+            writer.graph.apply(node);
+            Ok(())
+        })
     }
 
     pub fn graph_get(&self, id: &str) -> Option<super::graph::Node> {
-        self.lock.lock().unwrap().graph.get(id).cloned()
+        self.lock.lock().graph.get(id).cloned()
     }
 
     pub fn has_trace(&self) -> bool {
-        self.lock.lock().unwrap().has_trace
+        self.lock.lock().has_trace
     }
 
     pub fn graph_snapshot(&self) -> super::graph::Graph {
-        self.lock.lock().unwrap().graph.clone()
+        self.lock.lock().graph.clone()
+    }
+
+    pub(super) fn task_update(&self, task: TaskView) -> std::io::Result<()> {
+        self.append(Entry::TaskUpdate(task))
     }
 
     pub fn tasks(&self, tasks: Vec<TaskView>) -> std::io::Result<()> {
@@ -453,6 +606,26 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_writer_does_not_disable_later_checkpoints() {
+        let root = std::env::temp_dir().join(format!("koala-journal-{}", uuid::Uuid::new_v4()));
+        let journal = Journal::new(root.join("session.work"));
+        journal.context(&[Message::user("first")], &[]).unwrap();
+        std::thread::scope(|threads| {
+            let interrupted = threads.spawn(|| {
+                let _writer = journal.lock.lock();
+                panic!("interrupted writer");
+            });
+            assert!(interrupted.join().is_err());
+        });
+        let messages = [Message::user("first"), Message::assistant("second")];
+        journal.context(&messages, &[]).unwrap();
+        let replay = Journal::new(journal.path.clone()).load().unwrap().unwrap();
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[1].content.as_deref(), Some("second"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn crash_tail_is_ignored_and_repaired_without_losing_committed_state() {

@@ -67,6 +67,7 @@ impl ToolResult {
 
 /// Everything a tool may touch. Borrows are scoped to one ReAct run.
 pub struct ToolContext<'a> {
+    pub file_versions: Arc<files::FileVersions>,
     pub graph: Option<super::graph::Recorder>,
     pub todos: &'a mut TodoList,
     pub agent_memory: &'a AgentMemory,
@@ -114,6 +115,7 @@ impl SubagentSeed {
         events: &'a EventSender,
     ) -> ToolContext<'a> {
         ToolContext {
+            file_versions: Default::default(),
             graph: self.graph.clone(),
             todos,
             agent_memory,
@@ -214,6 +216,8 @@ mod tests {
 
     fn shared_state() -> Arc<SharedState> {
         Arc::new(SharedState {
+            login_shell: false,
+            trusted_project: None,
             llm: LlmClient::new(
                 "http://localhost",
                 "key",
@@ -243,6 +247,7 @@ mod tests {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = shared_state();
         let root = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut todos,
             agent_memory: &mem,
@@ -280,6 +285,7 @@ mod tests {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = shared_state();
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut todos,
             agent_memory: &mem,

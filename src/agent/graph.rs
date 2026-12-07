@@ -81,6 +81,15 @@ impl Graph {
             .map(|n| n.id.clone())
     }
 
+    pub fn annotate(&mut self, id: &str, key: &str, value: Value) -> Result<(), String> {
+        let index = *self
+            .index
+            .get(id)
+            .ok_or_else(|| format!("unknown graph node {id}"))?;
+        Arc::make_mut(&mut self.nodes[index]).data[key] = value;
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> Option<&Node> {
         self.index.get(id).map(|&i| self.nodes[i].as_ref())
     }
@@ -101,12 +110,12 @@ impl Recorder {
             run_id: String::new(),
         }
     }
+    pub fn tool_definitions(&self, tools: &[crate::llm::Tool]) -> std::io::Result<String> {
+        self.journal.tool_definitions(tools)
+    }
     pub fn annotate(&self, key: &str, value: Value) -> std::io::Result<()> {
-        if let Some(id) = &self.parent_id
-            && let Some(mut node) = self.journal.graph_get(id)
-        {
-            node.data[key] = value;
-            self.journal.graph_node(node)?;
+        if let Some(id) = &self.parent_id {
+            self.journal.graph_annotation(id, key, value)?;
         }
         Ok(())
     }
@@ -136,7 +145,7 @@ impl Recorder {
             inputs,
             kind,
             label: label.into(),
-            started_at: chrono::Utc::now().to_rfc3339(),
+            started_at: jiff::Timestamp::now().to_string(),
             finished_at: None,
             duration_ms: None,
             status: Status::Running,
@@ -176,7 +185,7 @@ impl Span {
         } else {
             status
         };
-        self.node.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        self.node.finished_at = Some(jiff::Timestamp::now().to_string());
         self.node.duration_ms = Some(self.started.elapsed().as_millis() as u64);
         self.node.data["result"] = output;
         self.recorder.journal.graph_node(self.node.clone())?;

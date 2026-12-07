@@ -3,6 +3,15 @@ use std::path::{Path, PathBuf};
 
 /// A sibling temporary file avoids partially truncating the destination on failure.
 pub(super) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    atomic_write_checked(path, content, true, || Ok(()))
+}
+
+pub(super) fn atomic_write_checked(
+    path: &Path,
+    content: &[u8],
+    replace: bool,
+    check: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     struct Temporary(PathBuf);
     impl Drop for Temporary {
         fn drop(&mut self) {
@@ -23,5 +32,10 @@ pub(super) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     file.write_all(content)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&temporary.0, path)
+    check()?;
+    if replace {
+        std::fs::rename(&temporary.0, path)
+    } else {
+        std::fs::hard_link(&temporary.0, path)
+    }
 }
