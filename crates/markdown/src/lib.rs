@@ -4,7 +4,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum MarkdownError {
     #[error("invalid frontmatter YAML: {0}")]
-    Yaml(#[from] serde_yml::Error),
+    Yaml(#[from] serde_norway::Error),
 }
 
 /// Only `name` and `description` are promised; every other field round-trips via `extra`.
@@ -15,7 +15,7 @@ pub struct FrontMatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(flatten)]
-    pub extra: serde_yml::Mapping,
+    pub extra: serde_norway::Mapping,
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub fn parse(text: &str) -> Result<ParsedMarkdown, MarkdownError> {
     for (i, line) in rest.iter().enumerate() {
         if line.trim_end() == "---" {
             let yaml = rest[..i].join("\n");
-            let frontmatter: FrontMatter = serde_yml::from_str(&yaml)?;
+            let frontmatter: FrontMatter = serde_norway::from_str(&yaml)?;
             let mut body_lines = &rest[i + 1..];
             let mut body_start_line = i + 3;
             if body_lines.first().is_some_and(|l| l.trim().is_empty()) {
@@ -65,7 +65,7 @@ pub fn parse(text: &str) -> Result<ParsedMarkdown, MarkdownError> {
 }
 
 pub fn render(frontmatter: &FrontMatter, body: &str) -> Result<String, MarkdownError> {
-    let yaml = serde_yml::to_string(frontmatter)?;
+    let yaml = serde_norway::to_string(frontmatter)?;
     let yaml = yaml.strip_prefix("---\n").unwrap_or(&yaml);
     Ok(format!(
         "---\n{}\n---\n\n{}",

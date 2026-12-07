@@ -2,8 +2,8 @@
 use super::event::{EventSender, SessionCommand, UiEvent};
 use super::{AgentError, SharedState, retry};
 use crate::i18n::{self, Key};
-use crate::llm::{DeltaAggregator, Message};
-use futures_util::StreamExt;
+use crate::llm::Message;
+
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -78,31 +78,29 @@ async fn reply(
     if used >= limit {
         return Err(AgentError::ContextBudget { used, limit });
     }
-    let mut delays = retry::backoff_delays(shared.max_retries).into_iter();
-    let mut stream = loop {
-        match shared.llm.chat_stream(messages, None).await {
-            Ok(stream) => break stream,
-            Err(error) => match delays.next().filter(|_| retry::is_retryable(&error)) {
-                Some(delay) => tokio::time::sleep(delay).await,
-                None => return Err(error.into()),
-            },
-        }
-    };
-    let mut answer = DeltaAggregator::default();
-    while let Some(delta) = stream.next().await {
-        let delta = delta?;
-        if let Some(text) = &delta.content {
-            let _ = events.send(UiEvent::Text(text.clone()));
-        }
-        if let Some(usage) = &delta.usage {
-            let _ = events.send(UiEvent::ContextUsage(Some(
-                usage.prompt_tokens.saturating_add(usage.completion_tokens),
-            )));
-            let _ = events.send(UiEvent::TokenUsage(usage.clone()));
-        }
-        answer.push(&delta);
-    }
-    let answer = answer.into_message();
+    let answer = retry::receive(
+        &shared.llm,
+        messages,
+        None,
+        shared.max_retries,
+        |_| Ok(()),
+        |delta, rewind| {
+            if rewind > 0 {
+                let _ = events.send(UiEvent::RewindText(rewind));
+            }
+            if let Some(text) = &delta.content {
+                let _ = events.send(UiEvent::Text(text.clone()));
+            }
+            if let Some(usage) = &delta.usage {
+                let _ = events.send(UiEvent::ContextUsage(Some(
+                    usage.prompt_tokens.saturating_add(usage.completion_tokens),
+                )));
+                let _ = events.send(UiEvent::TokenUsage(usage.clone()));
+            }
+            Ok(())
+        },
+    )
+    .await?;
     if answer.tool_calls.is_some() {
         return Err(crate::llm::LlmError::Stream(
             "Temporary conversations do not support tool calls".into(),

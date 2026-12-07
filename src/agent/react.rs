@@ -6,8 +6,7 @@ use super::permissions::Policy;
 use super::tools::{self, ToolCatalog, ToolContext};
 use super::{prompt, retry};
 use crate::extensions::Stage;
-use crate::llm::{DeltaAggregator, Message, ToolCall};
-use futures_util::StreamExt;
+use crate::llm::{Message, ToolCall};
 
 /// The ReAct loop: stream → tool calls (hooked, permission-checked) → repeat.
 /// `messages` contains history + the new user message; system state is refreshed
@@ -19,12 +18,28 @@ pub async fn run(
     max_rounds: Option<usize>,
     turn_context: Option<&str>,
 ) -> Result<String, AgentError> {
+    run_with_usage(ctx, messages, max_rounds, turn_context, &mut None).await
+}
+
+pub(super) async fn run_with_usage(
+    ctx: &mut ToolContext<'_>,
+    messages: &mut Vec<Message>,
+    max_rounds: Option<usize>,
+    turn_context: Option<&str>,
+    measured_input: &mut Option<(usize, usize)>,
+) -> Result<String, AgentError> {
     let registry = ToolCatalog::build(ctx.depth, &ctx.shared.extensions)
         .with_memory_controls(ctx.agent_memory);
     let tool_defs = registry.definitions_for_mode(ctx.plan_mode);
-    let resources = prompt::PromptResources::load(
+    let tool_hash = ctx
+        .graph
+        .as_ref()
+        .map(|g| g.tool_definitions(&tool_defs))
+        .transpose()?;
+    let resources = prompt::PromptResources::load_trusted(
         std::env::current_dir()?,
         crate::config::koala_dir().ok().as_deref(),
+        ctx.shared.trusted_project.as_deref(),
     )?;
 
     // Allow one final model response after the last permitted tool round,
@@ -32,6 +47,12 @@ pub async fn run(
     let mut remaining = max_rounds;
     let mut compact_attempts = 0;
     let mut inputs = Vec::new();
+    let tool_tokens = crate::llm::estimate_tokens(
+        &serde_json::to_string(&tool_defs).expect("serializable tools"),
+    );
+    let mut system_cache = None;
+    // Tool summaries only change the wire view; the active turn and checkpoints stay intact.
+    let mut tool_summaries = std::collections::BTreeMap::<usize, String>::new();
     loop {
         let memory = ctx
             .agent_memory
@@ -40,19 +61,26 @@ pub async fn run(
                 path: ctx.shared.memory_file.display().to_string(),
                 source,
             })?;
-        let mut system = prompt::build_system(prompt::PromptOptions {
-            resources: &resources,
-            catalog: &registry,
-            agent_memory: &memory,
-            skills: ctx.skills,
-            todos: ctx.todos,
-            plan_mode: ctx.plan_mode,
-            depth: ctx.depth,
-            lang: ctx.shared.lang.get(),
-        });
-        if let Some(context) = turn_context {
-            prompt::append_section(&mut system, "turn_context", context);
+        let lang = ctx.shared.lang.get();
+        if system_cache
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != lang)
+        {
+            system_cache = Some((
+                lang,
+                prompt::build_system(prompt::PromptOptions {
+                    resources: &resources,
+                    catalog: &registry,
+                    skills: ctx.skills,
+                    agent_memory: "",
+                    todos: &Default::default(),
+                    plan_mode: ctx.plan_mode,
+                    depth: ctx.depth,
+                    lang,
+                }),
+            ));
         }
+        let system = &system_cache.as_ref().expect("initialized system prompt").1;
         if messages
             .first()
             .is_some_and(|message| message.role == "system")
@@ -62,43 +90,50 @@ pub async fn run(
             messages.insert(0, Message::system(system));
         }
         let _ = ctx.events.send(UiEvent::Status(
-            crate::i18n::text(ctx.shared.lang.get(), crate::i18n::Key::StatusGenerating).into(),
+            crate::i18n::text(lang, crate::i18n::Key::StatusGenerating).into(),
         ));
-        let extension = ctx.shared.extensions.hook(Stage::BeforeModel,
-            serde_json::json!({"messages": messages, "tools": tool_defs, "depth": ctx.depth, "plan_mode": ctx.plan_mode})).await.map_err(AgentError::Extension)?;
-        let mut request = messages.clone();
+        let mut runtime = String::new();
+        prompt::append_section(&mut runtime, "agent_memory", &memory);
+        if !ctx.todos.is_empty() {
+            prompt::append_section(&mut runtime, "todos", &ctx.todos.render_prompt());
+        }
+        if let Some(context) = turn_context {
+            prompt::append_section(&mut runtime, "turn_context", context);
+        }
         if ctx.depth == 0 {
-            let context = ctx.background.result_context();
-            if !context.is_empty() {
-                if let Some(system) = request.first_mut().filter(|m| m.role == "system") {
-                    prompt::append_section(
-                        system.content.get_or_insert_default(),
-                        "background_results",
-                        &context,
-                    );
-                } else {
-                    request.insert(0, Message::system(context));
-                }
-            }
+            prompt::append_section(
+                &mut runtime,
+                "background_results",
+                &ctx.background.result_context(),
+            );
         }
-        if let Some(context) = extension.context {
-            if let Some(system) = request.first_mut().filter(|m| m.role == "system") {
-                prompt::append_section(
-                    system.content.get_or_insert_default(),
-                    "extension_context",
-                    &context,
-                );
+        let mut request = messages.clone();
+        for (&index, text) in &tool_summaries {
+            request[index].content = Some(text.clone());
+        }
+        if ctx.shared.extensions.subscribes(Stage::BeforeModel) {
+            let view = if ctx.shared.extensions.needs_full_history() {
+                messages.as_slice()
             } else {
-                request.insert(0, Message::system(context));
+                &messages[messages.len().saturating_sub(1)..]
+            };
+            let extension = ctx.shared.extensions.hook(Stage::BeforeModel,
+                serde_json::json!({"messages": view, "runtime_context": runtime, "tools": tool_defs, "depth": ctx.depth, "plan_mode": ctx.plan_mode}))
+                .await.map_err(AgentError::Extension)?;
+            if let Some(context) = extension.context {
+                prompt::append_section(&mut runtime, "extension_context", &context);
             }
         }
-        // Estimate input tokens, including tools and dynamic context, and reserve
-        // output tokens before applying the selected model's percentage budget.
-        let used = crate::llm::context_size(&request)
-            + crate::llm::estimate_tokens(
-                &serde_json::to_string(&tool_defs).expect("serializable tools"),
-            )
-            + 4096; // space reserved for the response
+        if !runtime.is_empty() {
+            request.push(Message::user(format!(
+                "Agent runtime context for this request:{runtime}"
+            )));
+        }
+        let estimate = crate::llm::context_size(&request) + tool_tokens;
+        let input = measured_input.map_or(estimate, |(previous, actual)| {
+            actual.saturating_add(estimate).saturating_sub(previous)
+        });
+        let used = input.saturating_add(4096);
         let limit = ctx.shared.llm.context_budget(ctx.shared.compact_threshold);
         if used >= limit {
             if compact_attempts >= 2 {
@@ -132,24 +167,68 @@ pub async fn run(
                     r.start(
                         Kind::Compaction,
                         "Automatic compaction",
-                        serde_json::json!({"before": history, "keep": keep}),
+                        serde_json::json!({"before_count": history.len(), "keep": keep}),
                         inputs.clone(),
                     )
                 })
                 .transpose()?;
-            let outcome =
-                super::compact::compact_keeping(&ctx.shared.llm, &mut history, keep, limit).await;
+            let outcome = super::compact::compact_in_language(
+                &ctx.shared.llm,
+                &mut history,
+                keep,
+                limit,
+                lang,
+            )
+            .await;
             if let Some(span) = &mut compact {
                 span.finish(if outcome.is_ok() { Status::Succeeded } else { Status::Failed },
-                    serde_json::json!({"after": history, "changed": outcome.as_ref().ok(), "error": outcome.as_ref().err().map(ToString::to_string)}))?;
+                    serde_json::json!({"after_count": history.len(), "changed": outcome.as_ref().ok(), "error": outcome.as_ref().err().map(ToString::to_string)}))?;
                 if outcome.as_ref().is_ok_and(|changed| *changed) {
                     inputs = vec![span.node.id.clone()];
                 }
             }
-            let changed = outcome?;
+            let mut changed = outcome?;
+            let mut wire_changed = false;
             if changed {
+                *measured_input = None;
                 *messages = history;
+                tool_summaries.clear();
                 checkpoint(ctx, messages)?;
+            } else {
+                // The current user turn alone can exceed the window in a long tool loop.
+                // Keep every message, id and argument. Summarize result bodies on the wire.
+                let mut saved = 0usize;
+                for (index, message) in messages.iter().enumerate() {
+                    if message.role != "tool" || tool_summaries.contains_key(&index) {
+                        continue;
+                    }
+                    let Some(body) = message.content.as_deref() else {
+                        continue;
+                    };
+                    if body.len() < 128 {
+                        continue;
+                    }
+                    let instruction = "Summarize this tool result concisely in the conversation's language. Preserve errors, decisions, paths and significant values.";
+                    if let Some(summary) =
+                        super::compact::summarize(&ctx.shared.llm, body, instruction, limit).await?
+                    {
+                        let view = format!("[Tool result summary] {summary}");
+                        let gain = crate::llm::estimate_tokens(body)
+                            .saturating_sub(crate::llm::estimate_tokens(&view));
+                        if gain > 0 {
+                            saved += gain;
+                            tool_summaries.insert(index, view);
+                            wire_changed = true;
+                        }
+                    }
+                    if saved > used.saturating_sub(limit) + limit / 10 {
+                        break;
+                    }
+                }
+                if wire_changed {
+                    *measured_input = None;
+                    changed = true;
+                }
             }
             ctx.shared
                 .extensions
@@ -159,25 +238,36 @@ pub async fn run(
                 )
                 .await
                 .map_err(AgentError::Extension)?;
-            compact_attempts += 1;
+            if wire_changed {
+                compact_attempts = 0;
+            } else {
+                compact_attempts += 1;
+            }
             // Rebuild system state and extension context after compaction.
             continue;
         }
         compact_attempts = 0;
         let mut model = ctx.graph.as_ref().map(|r| r.start(Kind::Model, ctx.shared.llm.model(),
-            serde_json::json!({"messages": request, "tools": tool_defs, "model": ctx.shared.llm.model(),
+            serde_json::json!({"message_count": request.len(), "messages_sha256": super::digest::json_hash(&request)?, "tools_sha256": tool_hash, "tool_count": tool_defs.len(), "model": ctx.shared.llm.model(),
                 "reasoning_effort": ctx.shared.llm.reasoning_effort()}), inputs.clone())).transpose()?;
         let run_graph = ctx.graph.clone();
         if let Some(model) = &model {
             ctx.graph = Some(model.recorder());
         }
         let response = async {
-            let mut stream = connect_with_retry(ctx, &request, &tool_defs).await?;
-            let mut agg = DeltaAggregator::default();
             let mut usage = serde_json::Value::Null;
-            while let Some(delta) = stream.next().await {
-                let delta = delta?;
+            let answer = retry::receive(&ctx.shared.llm, &request, Some(&tool_defs), ctx.shared.max_retries,
+                |attempt| {
+                    if attempt > 1 { let _ = ctx.events.send(UiEvent::Status(format!("{} ({attempt})", crate::i18n::text(lang, crate::i18n::Key::StatusRetrying)))); }
+                    if let Some(graph) = &ctx.graph { graph.annotate("connection_attempts", attempt.into())?; }
+                    Ok(())
+                },
+                |delta, rewind| {
+                if rewind > 0 { emit(ctx, UiEvent::RewindText(rewind))?; }
                 if let Some(u) = &delta.usage {
+                    if let Ok(actual) = usize::try_from(u.prompt_tokens) && actual > 0 {
+                        *measured_input = Some((estimate, actual));
+                    }
                     usage = serde_json::json!({"input_tokens": u.prompt_tokens, "output_tokens": u.completion_tokens});
                     if ctx.depth == 0 {
                         // Keep the last reported values visible between requests
@@ -187,9 +277,9 @@ pub async fn run(
                     }
                 }
                 if let Some(content) = &delta.content { emit(ctx, UiEvent::Text(content.clone()))?; }
-                agg.push(&delta);
-            }
-            Ok::<_, AgentError>((agg.into_message(), usage))
+                Ok(())
+            }).await?;
+            Ok::<_, AgentError>((answer, usage))
         }.await;
         ctx.graph = run_graph;
         if let Some(model) = &mut model {
@@ -225,16 +315,62 @@ pub async fn run(
             ctx.graph = Some(model.recorder());
         }
         inputs.clear();
-        for call in calls {
-            let (result, node_id) = execute_recorded(ctx, &registry, call).await;
-            if let Some(id) = node_id {
-                inputs.push(id);
+        let mut remaining_calls = calls;
+        while !remaining_calls.is_empty() {
+            let count = remaining_calls
+                .iter()
+                .take(4)
+                .take_while(|call| parallel_read(ctx, &registry, call))
+                .count();
+            let results = if count > 1 {
+                let registry = &registry;
+                futures_util::future::join_all(remaining_calls[..count].iter().map(|call| {
+                    let ctx = &*ctx;
+                    async move {
+                        let mut todos = ctx.todos.clone();
+                        let mut reader = ToolContext {
+                            file_versions: ctx.file_versions.clone(),
+                            graph: ctx.graph.clone(),
+                            todos: &mut todos,
+                            agent_memory: ctx.agent_memory,
+                            background: ctx.background.clone(),
+                            skills: ctx.skills,
+                            events: ctx.events,
+                            shared: ctx.shared,
+                            depth: ctx.depth,
+                            plan_mode: ctx.plan_mode,
+                        };
+                        execute_recorded(&mut reader, registry, call).await
+                    }
+                }))
+                .await
+            } else {
+                vec![execute_recorded(ctx, &registry, &remaining_calls[0]).await]
+            };
+            let done = results.len();
+            for (call, (result, node_id)) in remaining_calls.iter().zip(results) {
+                if let Some(id) = node_id {
+                    inputs.push(id);
+                }
+                messages.push(Message::tool(call.id.clone(), result.content));
+                checkpoint(ctx, messages)?;
             }
-            messages.push(Message::tool(call.id.clone(), result.content));
-            checkpoint(ctx, messages)?;
+            remaining_calls = &remaining_calls[done..];
         }
         ctx.graph = parent;
     }
+}
+
+fn parallel_read(ctx: &ToolContext<'_>, registry: &ToolCatalog, call: &ToolCall) -> bool {
+    let name = call.function.name.as_str();
+    matches!(name, "read" | "glob" | "grep")
+        && ctx.shared.hooks.pre_tool_use.is_empty()
+        && ctx.shared.hooks.post_tool_use.is_empty()
+        && !ctx.shared.extensions.subscribes(Stage::PreToolUse)
+        && !ctx.shared.extensions.subscribes(Stage::PostToolUse)
+        && serde_json::from_str(&call.function.arguments).is_ok_and(|args| {
+            registry.policy(&ctx.shared.permissions, name, &args) == Policy::Allow
+        })
 }
 
 fn compaction_payload(
@@ -275,6 +411,7 @@ fn emit(ctx: &ToolContext<'_>, event: UiEvent) -> Result<(), AgentError> {
     {
         let trace = match &event {
             UiEvent::Text(text) => Trace::Text(text.clone()),
+            UiEvent::RewindText(bytes) => Trace::RewindText(*bytes),
             UiEvent::ToolStart {
                 id,
                 name,
@@ -303,29 +440,6 @@ fn emit(ctx: &ToolContext<'_>, event: UiEvent) -> Result<(), AgentError> {
     }
     let _ = ctx.events.send(event);
     Ok(())
-}
-
-async fn connect_with_retry(
-    ctx: &ToolContext<'_>,
-    messages: &[Message],
-    tool_defs: &[crate::llm::Tool],
-) -> Result<crate::llm::BoxedDeltaStream, AgentError> {
-    let mut delays = retry::backoff_delays(ctx.shared.max_retries).into_iter();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        if let Some(graph) = &ctx.graph {
-            graph.annotate("connection_attempts", serde_json::json!(attempts))?;
-        }
-        match ctx.shared.llm.chat_stream(messages, Some(tool_defs)).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) if retry::is_retryable(&e) => match delays.next() {
-                Some(delay) => tokio::time::sleep(delay).await,
-                None => return Err(e.into()),
-            },
-            Err(e) => return Err(e.into()),
-        }
-    }
 }
 
 async fn execute_recorded(
@@ -464,6 +578,7 @@ async fn execute_checked(
             return tools::ToolResult::err(format!("permission denied: {name}"));
         }
         Policy::Ask => {
+            let _prompt = ctx.shared.permissions.prompt.lock().await;
             if let Some(graph) = &ctx.graph
                 && let Err(e) = graph.annotate("permission", serde_json::json!("waiting"))
             {
@@ -561,6 +676,7 @@ mod tests {
             events
         };
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,
@@ -600,6 +716,7 @@ mod tests {
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = agent.shared.clone();
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,
@@ -675,6 +792,7 @@ mod tests {
         let mut agent = Agent::new(&cfg).await.unwrap();
         let events = crate::agent::event::null_events();
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,
@@ -820,10 +938,16 @@ read_only = true
         )
         .unwrap();
         cfg.extensions.manifests = vec![manifest];
+        let untrusted = crate::extensions::load(&cfg.extensions, Vec::new()).unwrap();
+        assert!(!ToolCatalog::build(0, &untrusted).plan_allowed("test_search"));
+        cfg.extensions
+            .read_only_tools
+            .insert("test-tools".into(), vec!["test_search".into()]);
         cfg.permissions.mode = crate::config::PermissionMode::NeverAsk;
         let mut agent = Agent::new(&cfg).await.unwrap();
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,
@@ -860,6 +984,7 @@ read_only = true
         cfg.permissions.deny.push("test_search".into());
         let mut denied_agent = Agent::new(&cfg).await.unwrap();
         let mut denied_ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut denied_agent.todos,
             agent_memory: &denied_agent.agent_memory,

@@ -16,18 +16,64 @@ pub async fn compact_keeping(
     keep: usize,
     budget: usize,
 ) -> Result<bool, LlmError> {
+    compact_in_language(llm, history, keep, budget, crate::i18n::Lang::default()).await
+}
+
+pub(super) async fn compact_in_language(
+    llm: &LlmClient,
+    history: &mut Vec<Message>,
+    keep: usize,
+    budget: usize,
+    lang: crate::i18n::Lang,
+) -> Result<bool, LlmError> {
+    let (instruction, heading, acknowledgement) = match lang {
+        crate::i18n::Lang::En => (
+            "Update the running summary using the next conversation fragment. Keep user constraints, decisions, outstanding tasks and relevant facts. Resolve corrections and avoid repetition. Return only the updated summary in the conversation's language.",
+            "[Earlier conversation summary]",
+            "I will continue from this context.",
+        ),
+        crate::i18n::Lang::Zh => (
+            "结合下一段对话更新摘要，保留用户约束、决定、未完成的任务和相关事实。合并重复内容并保留最新纠正。用对话所用语言仅输出更新后的摘要。",
+            "[早前对话摘要]",
+            "了解，我会基于这些背景继续。",
+        ),
+    };
     let Some(mut split) = history.len().checked_sub(keep).filter(|n| *n > 1) else {
         return Ok(false);
     };
+    if let Some(latest) = history.iter().rposition(|message| message.role == "user") {
+        split = split.min(latest);
+    }
     // Keep each assistant tool call and all its results on the same side.
     while split > 0 && history[split].role == "tool" {
         split -= 1;
     }
-    if split == 0 {
+    let already_summary = split == 2
+        && history[0].content.as_deref().is_some_and(|t| {
+            t.starts_with("[Earlier conversation summary]\n") || t.starts_with("[早前对话摘要]\n")
+        });
+    if split == 0 || already_summary {
         return Ok(false);
     }
+    let mut retained = Vec::new();
+    let mut image_count: usize = history[split..].iter().map(|m| m.images.len()).sum();
+    let mut image_budget =
+        budget.saturating_sub(4096 + crate::llm::context_size(&history[split..])) / 2;
+    for (index, message) in history[..split].iter().enumerate().rev() {
+        let cost = crate::llm::context_size(std::slice::from_ref(message));
+        if keep > 1
+            && !message.images.is_empty()
+            && image_count + message.images.len() <= 2
+            && cost <= image_budget
+        {
+            retained.push(index);
+            image_budget -= cost;
+            image_count += message.images.len();
+        }
+    }
+    retained.reverse();
     let mut transcript = String::new();
-    for m in &history[..split] {
+    for (index, m) in history[..split].iter().enumerate() {
         if let Some(calls) = &m.tool_calls {
             for call in calls {
                 transcript.push_str(&format!(
@@ -36,7 +82,26 @@ pub async fn compact_keeping(
                 ));
             }
         }
-        let content = m.display_content();
+        let mut content = m.display_content();
+        if !retained.contains(&index) {
+            for image in &m.images {
+                let prompt = match lang {
+                    crate::i18n::Lang::Zh => {
+                        "简述这张早前的图片，保留可见的文字和与任务有关的细节。"
+                    }
+                    crate::i18n::Lang::En => {
+                        "Describe this earlier image concisely, including visible text and details relevant to the task."
+                    }
+                };
+                let request = Message::user_with_images(prompt, vec![image.clone()]);
+                if crate::llm::context_size(std::slice::from_ref(&request)) + 4096 <= budget
+                    && let Some(caption) = llm.chat(&[request], None).await?.content
+                {
+                    content.push('\n');
+                    content.push_str(&caption);
+                }
+            }
+        }
         if content.is_empty() {
             continue;
         }
@@ -45,10 +110,30 @@ pub async fn compact_keeping(
         transcript.push_str(&content);
         transcript.push_str("\n\n");
     }
+    let Some(summary) = summarize(llm, &transcript, instruction, budget).await? else {
+        return Ok(false);
+    };
+
+    let mut compacted = vec![
+        Message::user(format!("{heading}\n{summary}")),
+        Message::assistant(acknowledgement),
+    ];
+    compacted.extend(retained.into_iter().map(|i| history[i].clone()));
+    compacted.extend_from_slice(&history[split..]);
+    *history = compacted;
+    Ok(true)
+}
+
+pub(super) async fn summarize(
+    llm: &LlmClient,
+    transcript: &str,
+    instruction: &str,
+    budget: usize,
+) -> Result<Option<String>, LlmError> {
     // Summarize every byte before replacing any history. A single long message
     // can span batches; UTF-8 characters are never split.
-    let mut remaining = transcript.as_str();
-    let mut summaries = Vec::new();
+    let mut remaining = transcript;
+    let mut summary = String::new();
     while !remaining.is_empty() {
         let mut end = remaining.len().min(MAX_SUMMARY_INPUT_BYTES);
         let (rest, prompt) = loop {
@@ -56,53 +141,60 @@ pub async fn compact_keeping(
                 end -= 1;
             }
             if end == 0 {
-                return Ok(false);
+                return Ok(None);
             }
             let (batch, rest) = remaining.split_at(end);
-            let prompt = format!(
-                "把以下对话历史片段压缩成一份紧凑的摘要，保留：用户的偏好与约束、做过的决定、\
-                 进行中的任务状态、后续要用到的事实。片段可能从一条消息中间开始或结束。直接输出摘要文本，不要解释。\n\n{batch}"
-            );
+            let prompt = format!("{instruction}\n{summary}\n\n{batch}");
             if crate::llm::context_size(&[Message::user(&prompt)]).saturating_add(4096) <= budget {
                 break (rest, prompt);
             }
             end /= 2;
         };
-        let summary = llm
+        summary = llm
             .chat(&[Message::user(prompt)], None)
             .await?
             .content
             .unwrap_or_default();
         if summary.trim().is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        summaries.push(summary);
+
         remaining = rest;
     }
-    if summaries.is_empty() {
-        return Ok(false);
+    if summary.is_empty() {
+        return Ok(None);
     }
-    let summary = summaries.join("\n\n");
-    let mut compacted = vec![
-        Message::user(format!("[早前对话摘要]\n{summary}")),
-        Message::assistant("了解，我会基于这些背景继续。"),
-    ];
-    // Text summaries cannot substitute for visual evidence. Retain the original
-    // image questions so future turns still see their pixels and associations.
-    compacted.extend(
-        history[..split]
-            .iter()
-            .filter(|m| !m.images.is_empty())
-            .cloned(),
-    );
-    compacted.extend_from_slice(&history[split..]);
-    *history = compacted;
-    Ok(true)
+
+    Ok(Some(summary))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn entire_active_tool_turn_survives_compaction() {
+        let mock = crate::test_support::MockLlm::start(vec![crate::test_support::reply(
+            Message::assistant("older summary"),
+        )])
+        .await;
+        let mut history = vec![
+            Message::user("old"),
+            Message::assistant("old answer"),
+            Message::user("active task"),
+        ];
+        for id in 0..9 {
+            let call: Message = serde_json::from_value(serde_json::json!({"role":"assistant","tool_calls":[{"id":id.to_string(),"type":"function","function":{"name":"read","arguments":"{}"}}]})).unwrap();
+            history.push(call);
+            history.push(Message::tool(
+                id.to_string(),
+                format!("original result {id}"),
+            ));
+        }
+        let expected = serde_json::to_value(&history[2..]).unwrap();
+        assert!(compact(&mock.client, &mut history).await.unwrap());
+        assert_eq!(serde_json::to_value(&history[2..]).unwrap(), expected);
+    }
 
     #[tokio::test]
     async fn compaction_retains_old_images_with_their_original_question() {
@@ -194,13 +286,18 @@ mod tests {
         let second = mock.request().await;
         assert!(!first.to_string().contains("CRITICAL_MIDDLE_FACT"));
         assert!(second.to_string().contains("CRITICAL_MIDDLE_FACT"));
+        assert!(second.to_string().contains("prefix summary"));
         let sent_history = [&first, &second]
             .into_iter()
             .map(|request| {
                 request["messages"][0]["content"]
                     .as_str()
                     .unwrap()
-                    .split_once("\n\n")
+                    .split_once(if request == &first {
+                        "\n\n\n"
+                    } else {
+                        "prefix summary\n\n"
+                    })
                     .unwrap()
                     .1
             })

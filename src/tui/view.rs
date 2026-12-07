@@ -312,10 +312,8 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
             }
         }
     }
-    if focused {
-        if let Some(position) = cursor {
-            f.set_cursor_position(position);
-        }
+    if focused && let Some(position) = cursor {
+        f.set_cursor_position(position);
     }
 }
 

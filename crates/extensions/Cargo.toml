@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+futures-util = "0.3.34"
 koala-extension-api = { path = "../extension-api" }
 koala-process = { path = "../process" }
 serde = { version = "1.0.229", features = ["derive"] }

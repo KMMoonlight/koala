@@ -6,6 +6,64 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// Protect a project's default session directory including its input history.
+/// Publish the ignore file atomically so concurrent first launches see all rules.
+pub(super) fn protect_project_sessions(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if let Some(parent) = directory.parent() {
+        for path in [parent, directory] {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+                return Err(Error::other(
+                    "the default session directory cannot be a symbolic link",
+                ));
+            }
+        }
+    }
+    fs::create_dir_all(directory)?;
+    let ignore = directory.join(".gitignore");
+    let check = || -> std::io::Result<()> {
+        if !fs::symlink_metadata(&ignore)?.is_file() {
+            return Err(Error::other("session .gitignore must be a regular file"));
+        }
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&ignore)?;
+        file.lock()?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)?;
+        if contents
+            .lines()
+            .rev()
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            != Some("*")
+        {
+            file.write_all(b"\n*\n")?;
+            file.sync_all()?;
+        }
+        Ok(())
+    };
+    match check() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        result => return result,
+    }
+    let temp = directory.join(format!(".ignore-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let result = (|| {
+        file.write_all(b"*\n")?;
+        file.sync_all()?;
+        match fs::hard_link(&temp, &ignore) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => check(),
+            result => result,
+        }
+    })();
+    let _ = fs::remove_file(temp);
+    result
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Record {
     pub ts: String,
@@ -97,7 +155,9 @@ impl TranscriptStore {
         let append = || -> std::io::Result<()> {
             fs::create_dir_all(&self.directory)?;
             let mut bytes = Vec::new();
-            let ts = chrono::Local::now().to_rfc3339();
+            let ts = jiff::Zoned::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string();
             for (role, content) in [("user", input), ("assistant", reply)] {
                 serde_json::to_writer(
                     &mut bytes,
@@ -151,7 +211,7 @@ impl TranscriptStore {
 fn new_id() -> String {
     format!(
         "{}-{}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"),
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     )
 }
@@ -312,9 +372,9 @@ pub fn list(directory: &Path, current: &str, lang: Lang) -> Result<Vec<SessionVi
             SessionView {
                 id: id.into(),
                 title,
-                updated: chrono::DateTime::<chrono::Local>::from(modified)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string(),
+                updated: jiff::Zoned::try_from(modified)
+                    .map(|time| time.strftime("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default(),
                 current: id == current,
             },
         ));
@@ -326,6 +386,36 @@ pub fn list(directory: &Path, current: &str, lang: Lang) -> Result<Vec<SessionVi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_session_files_are_ignored_by_git() {
+        let root = std::env::temp_dir().join(format!("koala-git-{}", uuid::Uuid::new_v4()));
+        let dir = root.join(".koala/session");
+        protect_project_sessions(&dir).unwrap();
+        protect_project_sessions(&dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for name in ["chat.work", "chat.jsonl", ".input-history"] {
+            let file = dir.join(name);
+            fs::write(&file, "sample").unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["check-ignore", "-q", "--"])
+                    .arg(file)
+                    .current_dir(&root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn restored_turn_appends_without_losing_prefix_and_failed_restore_keeps_target() {

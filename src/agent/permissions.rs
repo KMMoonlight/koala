@@ -11,26 +11,45 @@ pub enum Policy {
 
 #[derive(Debug)]
 pub struct Permissions {
+    pub(super) prompt: tokio::sync::Mutex<()>,
     mode: RwLock<PermissionMode>,
     allow: HashSet<String>,
     deny: HashSet<String>,
+    protected_paths: Vec<std::path::PathBuf>,
 }
 
 impl Permissions {
     pub fn new(cfg: &PermissionsConfig) -> Self {
         Self {
+            prompt: Default::default(),
             mode: RwLock::new(cfg.mode),
             allow: cfg.allow.iter().cloned().collect(),
             deny: cfg.deny.iter().cloned().collect(),
+            protected_paths: cfg.protected_paths.clone(),
         }
     }
 
+    pub fn protected_write(&self, root: Option<&std::path::Path>, path: &std::path::Path) -> bool {
+        self.protected_paths.iter().any(|rule| {
+            let target = if rule.is_absolute() {
+                rule.clone()
+            } else if let Some(root) = root {
+                root.join(rule)
+            } else {
+                return true;
+            };
+            path.starts_with(&target)
+                || super::tools::catalog::resolved_target(&target)
+                    .is_some_and(|p| path.starts_with(p))
+        })
+    }
+
     pub fn mode(&self) -> PermissionMode {
-        *self.mode.read().unwrap()
+        *self.mode.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_mode(&self, mode: PermissionMode) {
-        *self.mode.write().unwrap() = mode;
+        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     /// Called after argument-rewriting hooks. Unknown tools require approval.

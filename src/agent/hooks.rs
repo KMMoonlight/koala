@@ -21,19 +21,19 @@ async fn run_hook_with_timeout(
     payload: &serde_json::Value,
     timeout: Duration,
 ) -> HookOutcome {
-    let child = super::process::spawn(
-        tokio::process::Command::new("bash")
-            .arg("-c")
-            .arg(command)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped()),
-    );
-    let (mut child, _group) = match child {
+    let mut shell = tokio::process::Command::new("bash");
+    shell
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let child = super::process::spawn(shell);
+    let (mut child, mut group) = match child {
         Ok(c) => c,
         Err(e) => return HookOutcome::Failed(format!("spawn failed: {e}")),
     };
-    let stdin = child.stdin.take();
+    let stdin = child.stdin().take();
     let data = payload.to_string().into_bytes();
     let exchange = async move {
         let writer = async move {
@@ -43,11 +43,12 @@ async fn run_hook_with_timeout(
                 let _ = stdin.shutdown().await;
             }
         };
-        let (_, output) = tokio::join!(writer, child.wait_with_output());
+        let (_, output) = tokio::join!(writer, Box::into_pin(child.wait_with_output()));
         output
     };
     match tokio::time::timeout(timeout, exchange).await {
         Ok(Ok(output)) => {
+            group.completed();
             let code = output.status.code().unwrap_or(-1);
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             match code {

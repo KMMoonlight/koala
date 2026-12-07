@@ -1,0 +1,890 @@
+use super::*;
+
+#[tokio::test]
+async fn image_turn_survives_tools_restart_and_tree_navigation() {
+    use crate::test_support::{MockLlm, stream};
+    use serde_json::json;
+    let mut mock = MockLlm::start(vec![
+        stream(json!({"tool_calls":[{"index":0,"id":"img-tool","function":{"name":"read","arguments":"{\"path\":\"missing-image-test-file\"}"}}]})),
+        stream(json!({"content":"a red pixel"})),
+        stream(json!({"content":"still red"})),
+    ]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    let image = crate::images::from_rgba(1, 1, &[255, 0, 0, 255]).unwrap();
+    agent
+        .run_turn_with_images("", vec![image.clone()], event::null_events())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let request = mock.request().await;
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"][0]["image_url"]["url"] == image.data_url)
+        );
+    }
+    let id = agent.transcript.id().to_owned();
+    let records =
+        transcripts::read(agent.transcript.path().parent().unwrap(), &id, agent.lang()).unwrap();
+    assert_eq!(records[0].images, vec![image.clone()]);
+    let turn = agent
+        .background
+        .journal
+        .as_ref()
+        .unwrap()
+        .graph_snapshot()
+        .nodes
+        .iter()
+        .find(|n| n.kind == graph::Kind::Turn)
+        .unwrap()
+        .id
+        .clone();
+    agent.new_session();
+    agent.restore_session(&id).unwrap();
+    assert_eq!(agent.history[0].images, vec![image.clone()]);
+    agent.navigate_turn(&turn, false).unwrap();
+    assert!(agent.history.is_empty());
+    agent.navigate_turn(&turn, true).unwrap();
+    assert_eq!(agent.history[0].images, vec![image.clone()]);
+    agent
+        .run_turn("what color was it?", event::null_events())
+        .await
+        .unwrap();
+    let request = mock.request().await;
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"][0]["image_url"]["url"] == image.data_url)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn image_failure_is_preserved_for_retry_and_invalid_input_is_not_recorded() {
+    use crate::test_support::MockLlm;
+    let mock = MockLlm::start(vec![(400, "model does not support images".into())]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    let image = crate::images::from_rgba(1, 1, &[0, 0, 0, 255]).unwrap();
+    let error = agent
+        .run_turn_with_images("explain", vec![image.clone()], event::null_events())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("does not support images"));
+    agent.record_interruption("").unwrap();
+    let id = agent.transcript.id().to_owned();
+    agent.restore_session(&id).unwrap();
+    assert_eq!(agent.history[0].images, vec![image.clone()]);
+    let history = serde_json::to_value(&agent.history).unwrap();
+    assert!(
+        agent
+            .run_turn_with_images("too many", vec![image; 5], event::null_events())
+            .await
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(&agent.history).unwrap(), history);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn restored_image_transcript_reaches_provider() {
+    use crate::test_support::{MockLlm, stream};
+    let mut mock = MockLlm::start(vec![stream(serde_json::json!({"content":"yes"}))]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    let dir = agent.transcript.path().parent().unwrap().to_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({"ts":"now", "role":"user", "content":"look", "images":[{"data_url":"data:image/png;base64,AQID", "width":1, "height":1}]});
+    std::fs::write(dir.join("image-test.jsonl"), format!("{record}\n")).unwrap();
+    agent.restore_session("image-test").unwrap();
+    agent
+        .run_turn("describe", event::null_events())
+        .await
+        .unwrap();
+    let request = mock.request().await;
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"][1]["image_url"]["url"] == "data:image/png;base64,AQID")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn graph_records_nested_runs_and_consumed_tool_results_after_restart() {
+    use crate::test_support::{MockLlm, stream};
+    use serde_json::json;
+    let mut mock = MockLlm::start(vec![
+        stream(json!({"tool_calls":[{"index":0,"id":"reused","function":{"name":"task","arguments":json!({"description":"child","prompt":"inspect"}).to_string()}}]})),
+        stream(json!({"tool_calls":[{"index":0,"id":"reused","function":{"name":"bash","arguments":json!({"command":"printf graph-child"}).to_string()}}]})),
+        stream(json!({"content":"child finished"})),
+        stream(json!({"content":"parent finished"})),
+    ]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    agent
+        .shared
+        .permissions
+        .set_mode(crate::config::PermissionMode::NeverAsk);
+    agent
+        .run_turn("nested task", event::null_events())
+        .await
+        .unwrap();
+    let journal = agent.background.journal.as_ref().unwrap();
+    let graph = work::Journal::new(journal.path.clone())
+        .load()
+        .unwrap()
+        .unwrap()
+        .graph;
+    assert_eq!(graph.nodes.len(), 8);
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .all(|n| n.status == graph::Status::Succeeded)
+    );
+    let task = graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == graph::Kind::Tool && n.label == "task")
+        .unwrap();
+    let child = graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == graph::Kind::Subagent)
+        .unwrap();
+    let bash = graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == graph::Kind::Tool && n.label == "bash")
+        .unwrap();
+    assert_eq!(child.parent_id.as_ref(), Some(&task.id));
+    assert_eq!(bash.run_id, child.id);
+    assert_ne!(
+        bash.id, task.id,
+        "provider call ids must not be graph identities"
+    );
+    assert_eq!(bash.data["result"]["model_output"], "graph-child");
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == graph::Kind::Model && n.inputs.contains(&bash.id))
+    );
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == graph::Kind::Model && n.inputs.contains(&task.id))
+    );
+    let request = mock.request().await;
+    let first_model = graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == graph::Kind::Model)
+        .unwrap();
+    assert_eq!(
+        first_model.data["message_count"],
+        request["messages"].as_array().unwrap().len()
+    );
+    assert!(first_model.data.get("messages").is_none());
+    assert_eq!(
+        first_model.data["tool_count"],
+        request["tools"].as_array().unwrap().len()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+async fn mock_agent(url: &str) -> (Agent, PathBuf) {
+    let root = std::env::temp_dir().join(format!("koala-review-{}", uuid::Uuid::new_v4()));
+    let mut cfg = Config::default();
+    cfg.permissions.mode = crate::config::PermissionMode::AskWhenNeed;
+    cfg.llm.model = "test".into();
+    cfg.llm.base_url = url.into();
+
+    cfg.agent.memory_file = root.join("memory.md");
+    cfg.agent.session_dir = root.join("sessions");
+    cfg.agent.max_tool_rounds = Some(1);
+    (Agent::new(&cfg).await.unwrap(), root)
+}
+
+#[tokio::test]
+async fn extension_context_is_budgeted_for_root_and_child() {
+    use crate::extensions::{Extension, ExtensionFuture, Response, Stage};
+    struct LargeContext;
+    impl Extension for LargeContext {
+        fn name(&self) -> &str {
+            "large-context"
+        }
+        fn hook<'a>(&'a self, stage: Stage, _: &'a serde_json::Value) -> ExtensionFuture<'a> {
+            Box::pin(async move {
+                Ok(Response {
+                    context: (stage == Stage::BeforeModel).then(|| "x".repeat(50000)),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    let mock = crate::test_support::MockLlm::start(vec![]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    Arc::get_mut(&mut agent.shared)
+        .unwrap()
+        .extensions
+        .register(Arc::new(LargeContext))
+        .unwrap();
+    assert!(matches!(
+        agent.run_turn("hello", event::null_events()).await,
+        Err(AgentError::ContextBudget { .. })
+    ));
+    let events = event::null_events();
+    let mut ctx = ToolContext {
+        file_versions: Default::default(),
+        graph: None,
+        todos: &mut agent.todos,
+        agent_memory: &agent.agent_memory,
+        background: agent.background.clone(),
+        skills: &agent.skills,
+        events: &events,
+        shared: &agent.shared,
+        depth: 1,
+        plan_mode: false,
+    };
+    assert!(matches!(
+        subagent::run(&mut ctx, "hello").await,
+        Err(AgentError::ContextBudget { .. })
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn new_session_preserves_curated_memory_and_updates_provenance_and_controls() {
+    use crate::test_support::{MockLlm, stream};
+    use agentmem::{Kind, Note, Scope};
+    let mut mock = MockLlm::start(vec![stream(serde_json::json!({"content":"你好"})); 3]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    let entry = |summary: &str| Note {
+        key: "language".into(),
+        kind: Kind::Preference,
+        scope: Scope::Project,
+        summary: summary.into(),
+        details: "DETAIL_NOT_IN_INDEX".into(),
+        expires_on: None,
+    };
+    let old = agent.agent_memory.upsert(entry("回答使用中文")).unwrap();
+    let background_memory = agent.agent_memory.clone();
+    agent.new_session();
+    let corrected = agent
+        .agent_memory
+        .upsert(entry("偏好简洁的中文回答"))
+        .unwrap();
+    assert_ne!(old.source, corrected.source);
+    assert!(corrected.source.contains(agent.session_id()));
+    let background_entry = background_memory
+        .upsert(Note {
+            key: "background-source".into(),
+            ..entry("后台任务继承原始来源")
+        })
+        .unwrap();
+    assert_eq!(background_entry.source, old.source);
+    agent
+        .agent_memory
+        .forget("background-source", Scope::Project)
+        .unwrap();
+    agent.run_turn("你好", event::null_events()).await.unwrap();
+    let initial = mock.request().await;
+    let system = initial["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(system.contains("偏好简洁的中文回答"));
+    assert!(!system.contains("DETAIL_NOT_IN_INDEX"));
+    assert!(system.contains("Do not resume old work"));
+    assert_eq!(
+        agent.agent_memory.entries(false).unwrap().len(),
+        1,
+        "a greeting with no memory write must not append a record"
+    );
+    agent.agent_memory.set_read_enabled(false);
+    agent.agent_memory.set_write_enabled(false);
+    assert!(!background_memory.read_enabled());
+    assert!(!background_memory.write_enabled());
+    agent.run_turn("hello", event::null_events()).await.unwrap();
+    let disabled = mock.request().await;
+    assert!(!disabled["messages"].to_string().contains("<agent_memory>"));
+    for tool in disabled["tools"].as_array().unwrap() {
+        assert_ne!(tool["function"]["name"], "recall");
+        assert_ne!(tool["function"]["name"], "remember");
+    }
+    agent.agent_memory.set_read_enabled(true);
+    agent.run_turn("hello", event::null_events()).await.unwrap();
+    let read_only = mock.request().await;
+    assert!(
+        read_only["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "recall")
+    );
+    assert!(
+        !read_only["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "remember")
+    );
+    assert_eq!(agent.agent_memory.entries(false).unwrap().len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn first_turn_crash_can_be_listed_restored_and_corruption_preserves_live_state() {
+    let (mut agent, root) = mock_agent("http://localhost:1").await;
+    let id = agent.session_id().to_owned();
+    let journal = agent.background.journal.as_ref().unwrap().clone();
+    journal
+        .trace(work::Trace::User("not finished".into()))
+        .unwrap();
+    journal
+        .context(&[Message::user("not finished")], &[])
+        .unwrap();
+    agent.new_session();
+    assert!(agent.list_sessions().unwrap().iter().any(|s| s.id == id));
+    agent.restore_session(&id).unwrap();
+    assert_eq!(agent.history[0].content.as_deref(), Some("not finished"));
+    let bad = journal.path.with_file_name("broken.work");
+    std::fs::write(bad, "bad record\n").unwrap();
+    assert!(agent.restore_session("broken").is_err());
+    assert_eq!(agent.session_id(), id);
+    assert_eq!(agent.history[0].content.as_deref(), Some("not finished"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn failed_plan_save_preserves_the_active_mode() {
+    let (mut agent, root) = mock_agent("http://localhost:1").await;
+    let path = agent.background.journal.as_ref().unwrap().path.clone();
+    std::fs::create_dir_all(&path).unwrap();
+    assert!(agent.toggle_plan_mode().is_err());
+    assert!(!agent.plan_mode());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn restore_keeps_plan_mode_across_sessions_and_restart() {
+    let (mut agent, root) = mock_agent("http://localhost:1").await;
+    let id = agent.session_id().to_owned();
+    agent
+        .background
+        .journal
+        .as_ref()
+        .unwrap()
+        .context(&[Message::user("investigate only")], &[])
+        .unwrap();
+    agent.toggle_plan_mode().unwrap();
+    agent.new_session();
+    agent.toggle_plan_mode().unwrap();
+    agent.restore_session(&id).unwrap();
+    assert!(
+        agent.plan_mode(),
+        "restore must not enable execution for a planning session"
+    );
+    let mut cfg = Config::default();
+    cfg.llm.model = "test".into();
+    cfg.agent.session_dir = root.join("sessions");
+    cfg.agent.memory_file = root.join("memory.md");
+    let mut restarted = Agent::new(&cfg).await.unwrap();
+    restarted.restore_session(&id).unwrap();
+    assert!(restarted.plan_mode());
+    assert_eq!(
+        restarted.history[0].content.as_deref(),
+        Some("investigate only")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn restore_recovers_tool_protocol_and_working_todos() {
+    use crate::test_support::{MockLlm, stream};
+    let mut mock = MockLlm::start(vec![
+        stream(serde_json::json!({"tool_calls": [{"index":0,"id":"todo-call","function":{"name":"todo_write","arguments":r#"{"todos":[{"content":"resume this work","status":"in_progress"}]}"#}}]})),
+        stream(serde_json::json!({"content":"planned"})),
+        stream(serde_json::json!({"content":"continued"})),
+    ]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    agent.run_turn("work", event::null_events()).await.unwrap();
+    let id = agent.session_id().to_owned();
+    let mut cfg = Config::default();
+    cfg.llm.model = "test".into();
+    cfg.llm.base_url = mock.url.clone();
+    cfg.agent.session_dir = root.join("sessions");
+    cfg.agent.memory_file = root.join("memory.md");
+    drop(agent);
+    let mut agent = Agent::new(&cfg).await.unwrap();
+    agent.restore_session(&id).unwrap();
+    assert_eq!(agent.todos.items.len(), 1, "working todos were lost");
+    assert!(
+        agent
+            .history
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("todo-call")),
+        "tool results were lost"
+    );
+    agent
+        .run_turn("continue", event::null_events())
+        .await
+        .unwrap();
+    mock.request().await;
+    mock.request().await;
+    let request = mock.request().await;
+    assert!(
+        request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("resume this work")
+    );
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool" && message["tool_call_id"] == "todo-call")
+    );
+    let saved = agent
+        .background
+        .journal
+        .as_ref()
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    assert!(saved.trace.iter().any(|trace| matches!(trace, work::Trace::ToolStart { name, arguments, .. } if name == "todo_write" && arguments.contains("resume this work"))));
+    assert!(saved.trace.iter().any(|trace| matches!(
+        trace,
+        work::Trace::ToolEnd {
+            is_error: false,
+            ..
+        }
+    )));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn prompt_and_tool_definitions_refresh_after_state_changes() {
+    use crate::test_support::{MockLlm, stream};
+    let mut mock = MockLlm::start(vec![
+        stream(serde_json::json!({"tool_calls": [
+            {"index":0,"id":"todo","function":{"name":"todo_write","arguments":serde_json::json!({"todos":[{"content":"LIVE_TODO_MARKER","status":"in_progress"}]}).to_string()}},
+            {"index":1,"id":"memory","function":{"name":"remember","arguments":serde_json::json!({"action":"upsert","key":"live-marker","kind":"constraint","summary":"LIVE_MEMORY_MARKER"}).to_string()}}
+        ]})),
+        stream(serde_json::json!({"content":"done"})),
+        stream(serde_json::json!({"content":"plan"})),
+    ]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    agent.run_turn("work", event::null_events()).await.unwrap();
+    let initial = mock.request().await;
+    let next = mock.request().await;
+    let system = |request: &serde_json::Value| {
+        request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!system(&initial).contains("LIVE_TODO_MARKER"));
+    assert!(!system(&initial).contains("LIVE_MEMORY_MARKER"));
+    assert_eq!(system(&initial), system(&next));
+    let runtime = next["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(runtime.contains("<todos>\n1. [~] LIVE_TODO_MARKER"));
+    assert!(runtime.contains("LIVE_MEMORY_MARKER"));
+    for name in ["read", "bash", "edit", "write"] {
+        assert!(system(&initial).contains(&format!("- {name}: ")));
+        assert!(
+            initial["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == name)
+        );
+    }
+    agent.toggle_plan_mode().unwrap();
+    agent
+        .run_turn("plan only", event::null_events())
+        .await
+        .unwrap();
+    let plan = mock.request().await;
+    assert!(system(&plan).contains("<plan_mode>"));
+    for name in ["bash", "edit", "write", "remember"] {
+        assert!(!system(&plan).contains(&format!("- {name}: ")));
+        assert!(
+            !plan["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == name)
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn background_index_reaches_model_and_stay_in_their_session() {
+    use crate::test_support::{MockLlm, stream};
+    let mut mock = MockLlm::start(vec![stream(serde_json::json!({"content": "ok"})); 3]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    let id = agent.background.register("task", "research");
+    agent
+        .background
+        .finish(id, true, "UNIQUE_BACKGROUND_RESULT".into());
+    let old_background = agent.background.clone();
+    let late = old_background.register("bash", "late");
+    agent
+        .run_turn("summarize", event::null_events())
+        .await
+        .unwrap();
+    let request = mock.request().await["messages"].to_string();
+    assert!(request.contains("research"));
+    assert!(!request.contains("UNIQUE_BACKGROUND_RESULT"));
+    agent.new_session();
+    old_background.finish(late, true, "STALE_BACKGROUND_RESULT".into());
+    agent
+        .run_turn("new conversation", event::null_events())
+        .await
+        .unwrap();
+    let request = mock.request().await["messages"].to_string();
+    assert!(!request.contains("UNIQUE_BACKGROUND_RESULT"));
+    assert!(!request.contains("STALE_BACKGROUND_RESULT"));
+    let id = agent.background.register("bash", "new task");
+    agent
+        .background
+        .finish(id, false, "NEW_BACKGROUND_FAILURE".into());
+    agent.run_turn("check", event::null_events()).await.unwrap();
+    let request = mock.request().await["messages"].to_string();
+    assert!(request.contains("new task"));
+    assert!(!request.contains("NEW_BACKGROUND_FAILURE"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn tool_round_limit_reports_failure_without_executing_extra_round() {
+    use crate::test_support::{MockLlm, stream};
+    let call = |text: &str| serde_json::json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "remember", "arguments": serde_json::json!({"action":"upsert","key": text.replace(' ', "-").to_lowercase(),"kind":"constraint","summary":text}).to_string()}}]});
+    let mock = MockLlm::start(vec![
+        stream(call("first allowed write")),
+        stream(call("EXTRA_WRITE")),
+    ])
+    .await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    let outcome = agent.run_turn("work", event::null_events()).await;
+    assert!(outcome.is_err(), "round exhaustion must not be successful");
+    let memory = agent.agent_memory.content().unwrap();
+    assert!(memory.contains("first allowed write"));
+    assert!(!memory.contains("EXTRA_WRITE"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn final_answer_is_allowed_after_last_tool_round() {
+    use crate::test_support::{MockLlm, stream};
+    let mock = MockLlm::start(vec![
+        stream(serde_json::json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "remember", "arguments": serde_json::json!({"action":"upsert","key":"fact","kind":"constraint","summary":"fact"}).to_string()}}]})),
+        stream(serde_json::json!({"content": "finished"})),
+    ]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    assert_eq!(
+        agent.run_turn("work", event::null_events()).await.unwrap(),
+        "finished"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn unlimited_tool_budget_continues_past_old_default() {
+    use crate::test_support::{MockLlm, stream};
+    let mut replies = Vec::new();
+    for round in 0..12 {
+        replies.push(stream(serde_json::json!({"tool_calls": [{"index": 0, "id": format!("c{round}"), "function": {
+            "name": "remember",
+            "arguments": serde_json::json!({"action":"upsert","key":format!("fact-{round}"),"kind":"constraint","summary": format!("fact {round}")}).to_string()
+        }}]})));
+    }
+    replies.push(stream(serde_json::json!({"content": "finished"})));
+    let mock = MockLlm::start(replies).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    Arc::get_mut(&mut agent.shared).unwrap().max_tool_rounds =
+        Config::default().agent.max_tool_rounds;
+    assert_eq!(
+        agent.run_turn("work", event::null_events()).await.unwrap(),
+        "finished"
+    );
+    let memory = serde_json::to_string(&agent.agent_memory.entries(false).unwrap()).unwrap();
+    for round in 0..12 {
+        assert!(memory.contains(&format!("fact {round}")));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn zero_tool_budget_still_allows_text_but_no_side_effects() {
+    use crate::test_support::{MockLlm, stream};
+    let mock = MockLlm::start(vec![
+        stream(serde_json::json!({"content": "hello"})),
+        stream(serde_json::json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "remember", "arguments": "{\"text\":\"must not write\"}"}}]})),
+    ]).await;
+    let (mut agent, root) = mock_agent(&mock.url).await;
+    Arc::get_mut(&mut agent.shared).unwrap().max_tool_rounds = Some(0);
+    assert_eq!(
+        agent.run_turn("hello", event::null_events()).await.unwrap(),
+        "hello"
+    );
+    assert!(matches!(
+        agent.run_turn("work", event::null_events()).await,
+        Err(AgentError::ToolRoundLimit(0))
+    ));
+    assert!(!root.join("memory.md").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_or_errored_stream_never_executes_pending_tools() {
+    use crate::test_support::MockLlm;
+    let delta = serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "remember", "arguments": "{\"text\":\"must not write\"}"}}]}}]});
+    for tail in [
+        "",
+        "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n",
+    ] {
+        let mock = MockLlm::start(vec![(200, format!("data: {delta}\n\n{tail}"))]).await;
+        let (mut agent, root) = mock_agent(&mock.url).await;
+        assert!(agent.run_turn("work", event::null_events()).await.is_err());
+        assert!(!root.join("memory.md").exists());
+        assert!(agent.history.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn completed_and_interrupted_turns_are_not_replayed_after_write_failure() {
+    let root = std::env::temp_dir().join(format!("koala-failed-save-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let blocked = root.join("not-a-directory");
+    std::fs::write(&blocked, "keep").unwrap();
+    let mut cfg = Config::default();
+    cfg.llm.model = "test".into();
+
+    cfg.agent.memory_file = root.join("memory.md");
+    cfg.agent.session_dir = blocked;
+    let mut agent = Agent::new(&cfg).await.unwrap();
+    agent.pending_input = Some("question".into());
+    assert!(
+        agent
+            .record_turn("question", &[], "completed answer")
+            .is_err()
+    );
+    agent.record_interruption("completed answer").unwrap();
+    assert_eq!(agent.history.len(), 2);
+    assert_eq!(
+        agent.history[1].content.as_deref(),
+        Some("completed answer")
+    );
+    assert!(agent.pending_input.is_none());
+    agent.pending_input = Some("next question".into());
+    assert!(agent.record_interruption("partial answer").is_err());
+    agent.record_interruption("partial answer").unwrap();
+    assert_eq!(agent.history.len(), 4);
+    assert!(agent.pending_input.is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn session_tree_keeps_siblings_and_restores_selected_context() {
+    use crate::test_support::{MockLlm, stream};
+    let root = std::env::temp_dir().join(format!("koala-tree-{}", uuid::Uuid::new_v4()));
+    let mut mock = MockLlm::start(
+        ["answer A", "answer B", "answer C", "answer D"]
+            .into_iter()
+            .map(|text| stream(serde_json::json!({"content":text})))
+            .collect(),
+    )
+    .await;
+    let mut cfg = Config::default();
+    cfg.llm.model = "test".into();
+    cfg.llm.base_url = mock.url.clone();
+    cfg.agent.session_dir = root.join("sessions");
+    cfg.agent.memory_file = root.join("memory.md");
+    let mut agent = Agent::new(&cfg).await.unwrap();
+    let session_id = agent.session_id().to_owned();
+    agent
+        .run_turn("question A", event::null_events())
+        .await
+        .unwrap();
+    mock.request().await;
+    let a = agent
+        .background
+        .journal
+        .as_ref()
+        .unwrap()
+        .graph_snapshot()
+        .current_turn
+        .unwrap();
+    agent
+        .run_turn("question B", event::null_events())
+        .await
+        .unwrap();
+    mock.request().await;
+    let b = agent
+        .background
+        .journal
+        .as_ref()
+        .unwrap()
+        .graph_snapshot()
+        .current_turn
+        .unwrap();
+    agent.navigate_turn(&a, true).unwrap();
+    agent
+        .run_turn("question C", event::null_events())
+        .await
+        .unwrap();
+    let request = mock.request().await;
+    let messages = request["messages"].to_string();
+    assert!(
+        messages.contains("question A")
+            && messages.contains("answer A")
+            && messages.contains("question C")
+    );
+    assert!(!messages.contains("question B") && !messages.contains("answer B"));
+    let graph = agent.background.journal.as_ref().unwrap().graph_snapshot();
+    let c = graph.current_turn.clone().unwrap();
+    assert_eq!(graph.turn_parent(&b).as_deref(), Some(a.as_str()));
+    assert_eq!(graph.turn_parent(&c).as_deref(), Some(a.as_str()));
+    assert_eq!(agent.session_id(), session_id);
+    agent.navigate_turn(&b, true).unwrap();
+    agent.new_session();
+    agent.restore_session(&session_id).unwrap();
+    assert_eq!(
+        agent
+            .background
+            .journal
+            .as_ref()
+            .unwrap()
+            .graph_snapshot()
+            .current_turn
+            .as_deref(),
+        Some(b.as_str())
+    );
+    assert!(
+        agent
+            .history
+            .iter()
+            .any(|m| m.content.as_deref() == Some("answer B"))
+    );
+    assert!(
+        !agent
+            .history
+            .iter()
+            .any(|m| m.content.as_deref() == Some("answer C"))
+    );
+    // Re-asking the first turn must not seed history from the linear transcript.
+    assert_eq!(agent.branch_before_turn(&a).unwrap(), "question A");
+    agent
+        .run_turn("question D", event::null_events())
+        .await
+        .unwrap();
+    let request = mock.request().await;
+    let messages = request["messages"].as_array().unwrap();
+    let users: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["content"], "question D");
+    let graph = agent.background.journal.as_ref().unwrap().graph_snapshot();
+    assert!(
+        graph
+            .turn_parent(graph.current_turn.as_deref().unwrap())
+            .is_none()
+    );
+    assert_eq!(
+        graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == graph::Kind::Turn)
+            .count(),
+        4
+    );
+    assert_eq!(
+        std::fs::read_dir(root.join("sessions"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "work"))
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn branching_keeps_only_prior_context_and_preserves_original() {
+    let root = std::env::temp_dir().join(format!("koala-branch-{}", uuid::Uuid::new_v4()));
+    let mut cfg = crate::config::Config::default();
+    cfg.llm.model = "test".into();
+    cfg.agent.session_dir = root.join("sessions");
+    cfg.agent.memory_file = root.join("memory.md");
+    let mut agent = Agent::new(&cfg).await.unwrap();
+    let journal = agent.background.journal.clone().unwrap();
+    journal
+        .trace(work::Trace::User("prior question".into()))
+        .unwrap();
+    journal
+        .trace(work::Trace::Text("prior answer".into()))
+        .unwrap();
+    journal
+        .context(
+            &[
+                Message::user("prior question"),
+                Message::assistant("prior answer"),
+            ],
+            &[],
+        )
+        .unwrap();
+    let mut turn = graph::Recorder::new(journal.clone())
+        .start(
+            graph::Kind::Turn,
+            "retry",
+            serde_json::json!({"input":"retry\nthis"}),
+            vec![],
+        )
+        .unwrap();
+    journal
+        .trace(work::Trace::User("retry\nthis".into()))
+        .unwrap();
+    journal
+        .context(&[Message::user("future content must be excluded")], &[])
+        .unwrap();
+    turn.finish(graph::Status::Failed, serde_json::json!({}))
+        .unwrap();
+    let before = std::fs::read(&journal.path).unwrap();
+    let original = agent.session_id().to_owned();
+    assert!(agent.branch_before_turn("missing").is_err());
+    assert_eq!(agent.session_id(), original);
+    assert_eq!(
+        agent.branch_before_turn(&turn.node.id).unwrap(),
+        "retry\nthis"
+    );
+    assert_eq!(agent.session_id(), original);
+    assert_eq!(agent.history.len(), 2);
+    assert_eq!(agent.history[1].content.as_deref(), Some("prior answer"));
+    assert!(std::fs::read(&journal.path).unwrap().starts_with(&before));
+    assert!(journal.graph_snapshot().get(&turn.node.id).is_some());
+    let branch = agent.session_id().to_owned();
+    agent.new_session();
+    agent.restore_session(&branch).unwrap();
+    assert_eq!(agent.history.len(), 2);
+    assert_eq!(agent.history[0].content.as_deref(), Some("prior question"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn session_id_is_filesystem_safe() {
+    let store = transcripts::TranscriptStore::new(PathBuf::new());
+    let id = store.id();
+    assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    assert_eq!(id.len(), 15 + 1 + 6);
+}

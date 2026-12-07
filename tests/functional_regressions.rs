@@ -192,6 +192,34 @@ fn background_index_is_bounded_and_all_results_are_readable_by_page() {
 }
 
 #[test]
+fn background_journal_grows_with_each_new_task_and_restores_its_output() {
+    let root = Temp::new();
+    let journal = Journal::new(root.0.join("tasks.work"));
+    let manager = BackgroundManager::default().for_session(journal.clone(), vec![]);
+    let output = "x".repeat(4096);
+    let mut halfway = 0;
+    for n in 1..=32 {
+        let id = manager.register("task", "build");
+        assert!(manager.finish(id, true, output.clone()));
+        if n == 16 {
+            halfway = std::fs::metadata(&journal.path).unwrap().len();
+        }
+    }
+    let size = std::fs::metadata(&journal.path).unwrap().len();
+    assert!(
+        size < halfway * 21 / 10,
+        "at 16 tasks {halfway}, at 32 tasks {size}"
+    );
+    let tasks = Journal::new(journal.path.clone())
+        .load()
+        .unwrap()
+        .unwrap()
+        .tasks;
+    assert_eq!(tasks.len(), 32);
+    assert!(tasks.iter().all(|task| task.output == output));
+}
+
+#[test]
 fn journal_context_growth_is_linear_and_round_trips_after_restart() {
     let root = Temp::new();
     let journal = Journal::new(root.0.join("state.work"));
@@ -216,6 +244,23 @@ fn journal_context_growth_is_linear_and_round_trips_after_restart() {
         serde_json::to_value(reopened.load().unwrap().unwrap().messages).unwrap(),
         serde_json::to_value(&messages).unwrap()
     );
+}
+
+#[test]
+fn stream_replacement_replays_without_partial_text() {
+    use koala::agent::work::Trace;
+    let root = Temp::new();
+    let journal = Journal::new(root.0.join("stream.work"));
+    journal.trace(Trace::User("question".into())).unwrap();
+    journal.trace(Trace::Text("第一稿".into())).unwrap();
+    journal.trace(Trace::RewindText("第一稿".len())).unwrap();
+    journal.trace(Trace::Text("replacement".into())).unwrap();
+    let restored = journal.load().unwrap().unwrap();
+    assert_eq!(
+        restored.messages.last().unwrap().content.as_deref(),
+        Some("replacement")
+    );
+    assert!(!format!("{:?}", restored.trace).contains("第一稿"));
 }
 
 #[test]
@@ -352,7 +397,12 @@ async fn deepseek_compacted_and_legacy_assistants_have_reasoning_on_wire() {
 
 #[tokio::test]
 async fn plan_mode_executes_native_search_through_the_model_tool_loop() {
-    let root = Temp::new();
+    let root = Temp(
+        std::env::current_dir()
+            .unwrap()
+            .join(format!(".koala-search-{}", uuid::Uuid::new_v4())),
+    );
+    std::fs::create_dir(&root.0).unwrap();
     let path = root.0.join("source.txt");
     std::fs::write(&path, "first\nneedle\n").unwrap();
     let mut mock = MockLlm::start(vec![
@@ -493,4 +543,27 @@ async fn percentage_budget_scales_with_the_selected_context_window() {
             ));
         }
     }
+}
+
+#[tokio::test]
+async fn real_usage_triggers_compaction_on_the_next_turn() {
+    let root = Temp::new();
+    let usage = (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11800,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n".into());
+    let mut mock = MockLlm::start(vec![
+        stream(json!({"content":"one"})),
+        stream(json!({"content":"two"})),
+        usage,
+        reply(Message::assistant("summary")),
+        stream(json!({"content":"done"})),
+    ])
+    .await;
+    let mut agent = Agent::new(&config(&root, &mock.url)).await.unwrap();
+    for input in ["a", "b", "c", "d"] {
+        agent.run_turn(input, event::null_events()).await.unwrap();
+    }
+    for _ in 0..3 {
+        assert_eq!(mock.request().await["stream"], true);
+    }
+    assert_ne!(mock.request().await["stream"], true);
+    assert_eq!(mock.request().await["stream"], true);
 }

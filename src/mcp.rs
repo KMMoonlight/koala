@@ -104,35 +104,110 @@ struct RemoteTool {
 struct McpExtension {
     name: String,
     service: RunningService<RoleClient, ()>,
+    _stderr_reader: tokio::task::JoinSet<()>,
     tools: Vec<RemoteTool>,
     timeout: Duration,
 }
 
-pub async fn load(config: &McpConfig, extensions: &mut Extensions) -> Result<(), String> {
-    // Validate all entries before launching any programs.
-    for (name, cfg) in &config.servers {
-        if cfg.enabled {
-            cfg.validate(name).map_err(|e| format!("MCP {name}: {e}"))?;
+pub async fn load(config: &McpConfig, extensions: &mut Extensions) -> Vec<String> {
+    let starts =
+        config
+            .servers
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .map(|(name, cfg)| async move {
+                let connect = async {
+                    cfg.validate(name)?;
+                    McpExtension::connect(name, cfg).await
+                };
+                (name, connect.await)
+            });
+    let mut warnings = Vec::new();
+    for (name, result) in futures_util::future::join_all(starts).await {
+        if let Err(reason) = result.and_then(|ext| extensions.register(Arc::new(ext))) {
+            warnings.push(format!("MCP {name}: {reason}"));
         }
     }
-    for (name, cfg) in &config.servers {
-        if !cfg.enabled {
-            continue;
-        }
-        let extension = tokio::time::timeout(
-            Duration::from_secs(cfg.startup_timeout_secs),
-            McpExtension::connect(name, cfg),
-        )
-        .await
-        .map_err(|_| format!("MCP {name}: startup timed out"))?
-        .map_err(|e| format!("MCP {name}: {e}"))?;
-        extensions.register(Arc::new(extension))?;
+    warnings
+}
+
+async fn open_server_log(name: &str) -> std::io::Result<tokio::fs::File> {
+    let dir = crate::config::koala_dir()
+        .map_err(std::io::Error::other)?
+        .join("logs");
+    tokio::fs::create_dir_all(&dir).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(dir.join(format!("mcp-{name}.log"))).await
+}
+
+pub async fn reconnect(
+    config: &McpConfig,
+    extensions: &Extensions,
+    name: &str,
+) -> Result<(), String> {
+    let server = config
+        .servers
+        .get(name)
+        .ok_or_else(|| format!("unknown MCP server: {name}"))?;
+    if !server.enabled {
+        return Err(format!("MCP {name} is disabled in configuration"));
     }
-    Ok(())
+    server.validate(name)?;
+    let replacement = McpExtension::connect(name, server).await?;
+    extensions.replace_mcp(Arc::new(replacement))
+}
+
+// FNV-1a gives a deterministic suffix independent of the Rust release and process.
+fn tool_name(server: &str, tool: &str) -> Result<String, String> {
+    if !valid_name(tool) {
+        return Err(format!("invalid MCP tool name: {tool}"));
+    }
+    let full = format!("mcp__{server}__{tool}");
+    if full.len() <= 64 {
+        return Ok(full);
+    }
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in full.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    Ok(format!("{}_{hash:016x}", &full[..47]))
 }
 
 impl McpExtension {
     async fn connect(name: &str, cfg: &ServerConfig) -> Result<Self, String> {
+        let mut readers = tokio::task::JoinSet::new();
+        let diagnostic = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempt = Self::connect_inner(name, cfg, &mut readers, diagnostic.clone());
+        let outcome = tokio::time::timeout(Duration::from_secs(cfg.startup_timeout_secs), attempt)
+            .await
+            .unwrap_or_else(|_| Err("startup timed out".to_owned()));
+        if let Err(mut reason) = outcome {
+            // The server may have closed stdout just before its stderr was drained.
+            if !readers.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(50), readers.join_next()).await;
+            }
+            let bytes = diagnostic.lock().unwrap_or_else(|e| e.into_inner());
+            let detail: String = String::from_utf8_lossy(&bytes)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if !detail.trim().is_empty() {
+                reason.push_str(&format!(" (stderr: {})", detail.trim()));
+            }
+            return Err(reason);
+        }
+        outcome
+    }
+
+    async fn connect_inner(
+        name: &str,
+        cfg: &ServerConfig,
+        readers: &mut tokio::task::JoinSet<()>,
+        diagnostic: Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> Result<Self, String> {
         let service = if let Some(command) = &cfg.command {
             let mut cmd = tokio::process::Command::new(command);
             cmd.args(&cfg.args).envs(&cfg.env).kill_on_drop(true);
@@ -140,10 +215,33 @@ impl McpExtension {
                 cmd.current_dir(cwd);
             }
             // Server logs must never write over the terminal UI.
-            let (transport, _) = TokioChildProcess::builder(cmd)
-                .stderr(std::process::Stdio::null())
+            let (transport, stderr) = TokioChildProcess::builder(cmd)
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .map_err(|e| e.to_string())?;
+            if let Some(mut stderr) = stderr {
+                let name = name.to_owned();
+                readers.spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut file = open_server_log(&name).await.ok();
+                    let mut chunk = [0; 8192];
+                    while let Ok(n) = stderr.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        {
+                            let mut bytes = diagnostic.lock().unwrap_or_else(|e| e.into_inner());
+                            let keep = n.min(4096 - bytes.len());
+                            bytes.extend_from_slice(&chunk[..keep]);
+                        }
+                        if let Some(log) = &mut file
+                            && log.write_all(&chunk[..n]).await.is_err()
+                        {
+                            file = None;
+                        }
+                    }
+                });
+            }
             ().serve(transport).await.map_err(|e| e.to_string())?
         } else {
             let mut headers = std::collections::HashMap::new();
@@ -180,12 +278,7 @@ impl McpExtension {
         let mut tools = Vec::new();
         let mut names = HashSet::new();
         for tool in discovered {
-            let local_name = format!("mcp__{name}__{}", tool.name);
-            if !valid_name(&local_name) || local_name.len() > 64 {
-                return Err(format!(
-                    "tool name cannot be exposed to the model (ASCII letters/digits/_/-, max 64 bytes including prefix): {local_name}"
-                ));
-            }
+            let local_name = tool_name(name, &tool.name)?;
             if !names.insert(tool.name.to_string()) {
                 return Err(format!("duplicate tool: {}", tool.name));
             }
@@ -207,6 +300,7 @@ impl McpExtension {
         Ok(Self {
             name: format!("mcp:{name}"),
             service,
+            _stderr_reader: std::mem::take(readers),
             tools,
             timeout: Duration::from_secs(cfg.timeout_secs),
         })
@@ -234,6 +328,12 @@ impl Drop for CancelOnDrop {
 }
 
 impl Extension for McpExtension {
+    fn connected(&self) -> bool {
+        !self.service.is_closed() && !self.service.peer().is_transport_closed()
+    }
+    fn subscribes(&self, _: Stage) -> bool {
+        false
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -336,6 +436,33 @@ mod tests {
             assert!(server.validate("test").is_err());
         }
         assert!(fixture().validate("bad/name").is_err());
+    }
+
+    #[test]
+    fn long_tool_names_are_stable_short_and_distinct() {
+        let prefix = "long".repeat(30);
+        let a = tool_name("local", &format!("{prefix}a")).unwrap();
+        let b = tool_name("local", &format!("{prefix}b")).unwrap();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert_eq!(a, tool_name("local", &format!("{prefix}a")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_server_includes_bounded_startup_stderr() {
+        let mut cfg = McpConfig::default();
+        cfg.servers.insert(
+            "broken".into(),
+            ServerConfig {
+                command: Some("sh".into()),
+                args: vec!["-c".into(), "echo missing-settings >&2; exit 1".into()],
+                ..Default::default()
+            },
+        );
+        let warnings = load(&cfg, &mut Extensions::default()).await;
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("missing-settings"), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -466,17 +593,34 @@ mod tests {
         let mut config = McpConfig {
             servers: BTreeMap::from([("disabled".into(), disabled)]),
         };
-        load(&config, &mut extensions).await.unwrap();
+        assert!(load(&config, &mut extensions).await.is_empty());
         assert!(extensions.tools().is_empty());
         let mut hanging = fixture();
         hanging.startup_timeout_secs = 1;
         hanging.env.insert("MCP_TEST_HANG".into(), "1".into());
         config.servers.insert("hanging".into(), hanging);
+        config.servers.insert("healthy".into(), fixture());
         assert!(
             load(&config, &mut extensions)
                 .await
-                .unwrap_err()
-                .contains("MCP hanging: startup timed out")
+                .iter()
+                .any(|error| error.contains("MCP hanging: startup timed out"))
+        );
+        assert!(
+            extensions
+                .tools()
+                .iter()
+                .any(|tool| tool.function.name.starts_with("mcp__healthy__"))
+        );
+        reconnect(&config, &extensions, "healthy").await.unwrap();
+        assert!(extensions.connected("mcp:healthy"));
+        assert_eq!(
+            extensions
+                .tools()
+                .iter()
+                .filter(|t| t.function.name == "mcp__healthy__echo")
+                .count(),
+            1
         );
         let cfg = ServerConfig {
             read_only_tools: vec!["typo".into()],

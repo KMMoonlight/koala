@@ -60,7 +60,11 @@ pub async fn list_model_names(connection: &Connection) -> Result<Vec<String>, Ll
         .await?)
 }
 
-fn request(messages: &[Message], tools: Option<&[Tool]>) -> Result<ChatRequest, LlmError> {
+fn request(
+    cache_system: bool,
+    messages: &[Message],
+    tools: Option<&[Tool]>,
+) -> Result<ChatRequest, LlmError> {
     let mut converted = Vec::with_capacity(messages.len());
     for message in messages {
         let mut parts = Vec::new();
@@ -118,6 +122,9 @@ fn request(messages: &[Message], tools: Option<&[Tool]>) -> Result<ChatRequest, 
         } else {
             let content = MessageContent::from_parts(parts);
             converted.push(match message.role.as_str() {
+                "system" if cache_system => {
+                    ChatMessage::system(content).with_options(genai::chat::CacheControl::Ephemeral)
+                }
                 "system" => ChatMessage::system(content),
                 "user" => ChatMessage::user(content),
                 "assistant" => ChatMessage::assistant(content),
@@ -186,7 +193,7 @@ pub async fn chat(
     let response = client(connection)?
         .exec_chat(
             ModelIden::new(kind(connection)?, model.to_owned()),
-            request(messages, tools)?,
+            request(kind(connection)? == AdapterKind::Anthropic, messages, tools)?,
             Some(&options(connection, effort)),
         )
         .await?;
@@ -240,7 +247,7 @@ pub async fn chat_stream(
     let response = client(connection)?
         .exec_chat_stream(
             ModelIden::new(kind(connection)?, model.to_owned()),
-            request(messages, tools)?,
+            request(kind(connection)? == AdapterKind::Anthropic, messages, tools)?,
             Some(&options(connection, effort)),
         )
         .await?;
@@ -340,7 +347,8 @@ mod tests {
                 arguments: "{}".into(),
             },
         }]);
-        let request = request(&[assistant, Message::tool("call-1", "result")], None).unwrap();
+        let request =
+            request(false, &[assistant, Message::tool("call-1", "result")], None).unwrap();
         assert!(request.messages[0].content.iter().any(
             |part| matches!(part, ContentPart::ThoughtSignature(value) if value == "signed-thought")
         ));

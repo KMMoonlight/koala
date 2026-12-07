@@ -14,13 +14,17 @@ pub fn supports_provider(value: &str) -> bool {
 #[derive(Debug, Error)]
 pub enum LlmError {
     #[error("provider error: {0}")]
-    Provider(#[from] genai::Error),
+    Provider(genai::Error),
     #[error("unsupported provider: {0}")]
     UnsupportedProvider(String),
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("api error (status {status}): {body}")]
-    Api { status: u16, body: String },
+    Api {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
     #[error("invalid SSE payload: {0}")]
     Sse(#[from] serde_json::Error),
     #[error("stream error: {0}")]
@@ -29,6 +33,44 @@ pub enum LlmError {
     UnexpectedEof,
     #[error("response contained no choices")]
     EmptyResponse,
+}
+
+impl From<genai::Error> for LlmError {
+    fn from(error: genai::Error) -> Self {
+        use genai::{Error, webc};
+        match error {
+            Error::HttpError { status, body, .. } => Self::Api {
+                status: status.as_u16(),
+                body,
+                retry_after: None,
+            },
+            Error::WebModelCall {
+                webc_error:
+                    webc::Error::ResponseFailedStatus {
+                        status,
+                        body,
+                        headers,
+                    },
+                ..
+            } => Self::Api {
+                status: status.as_u16(),
+                body,
+                retry_after: headers
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            },
+            Error::WebModelCall {
+                webc_error: webc::Error::Reqwest(http),
+                ..
+            } => Self::Http(http),
+            Error::WebStream { error, .. } => match error.downcast::<reqwest::Error>() {
+                Ok(http) => Self::Http(*http),
+                Err(other) => Self::Stream(other.to_string()),
+            },
+            other => Self::Provider(other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -673,6 +715,11 @@ impl LlmClient {
         let resp = req.json(&request).send().await?;
         let status = resp.status();
         if !status.is_success() {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|s| s.to_str().ok())
+                .map(str::to_owned);
             let mut body = resp.text().await.unwrap_or_default();
             if matches!(status.as_u16(), 400 | 415 | 422)
                 && messages.iter().any(|m| !m.images.is_empty())
@@ -684,6 +731,7 @@ impl LlmClient {
             return Err(LlmError::Api {
                 status: status.as_u16(),
                 body,
+                retry_after,
             });
         }
         Ok(resp)

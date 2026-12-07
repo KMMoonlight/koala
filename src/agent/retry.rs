@@ -1,47 +1,174 @@
-use crate::llm::LlmError;
-use std::time::Duration;
+use super::AgentError;
+use crate::llm::{DeltaAggregator, LlmClient, LlmError, Message, StreamDelta, Tool};
+use futures_util::StreamExt;
+use std::{error::Error, time::Duration};
 
-/// Retry only connection-phase failures: transport errors, 429 and 5xx.
-/// Mid-stream failures are not retryable (partial output may already exist).
 pub fn is_retryable(err: &LlmError) -> bool {
     match err {
-        LlmError::Http(_) => true,
-        LlmError::Api { status, .. } => *status == 429 || *status >= 500,
+        LlmError::Http(http) => {
+            if http.is_timeout() || http.is_body() {
+                return true;
+            }
+            let mut cause = http.source();
+            while let Some(error) = cause {
+                if let Some(io) = error.downcast_ref::<std::io::Error>() {
+                    use std::io::ErrorKind::*;
+                    return matches!(
+                        io.kind(),
+                        ConnectionRefused
+                            | ConnectionReset
+                            | ConnectionAborted
+                            | UnexpectedEof
+                            | TimedOut
+                            | BrokenPipe
+                            | NotConnected
+                    );
+                }
+                cause = error.source();
+            }
+            false
+        }
+        LlmError::UnexpectedEof => true,
+        LlmError::Api { status, .. } => *status == 429 || (500..600).contains(status),
         _ => false,
     }
 }
 
-/// Exponential backoff with jitter: 1s, 2s, 4s, ... (one entry per retry).
-pub fn backoff_delays(max_retries: usize) -> Vec<Duration> {
-    (0..max_retries)
-        .map(|i| {
-            let base_ms = 1000u64 << i.min(5);
-            let jitter = (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_millis() as u64)
-                .unwrap_or(0))
-                % 500;
-            Duration::from_millis(base_ms + jitter)
-        })
-        .collect()
+fn delay(error: &LlmError, attempt: usize) -> Duration {
+    if let LlmError::Api {
+        retry_after: Some(value),
+        ..
+    } = error
+    {
+        if let Ok(seconds) = value.trim().parse::<u32>() {
+            return Duration::from_secs(seconds.into());
+        }
+        if let Ok(when) = jiff::fmt::rfc2822::parse(value) {
+            return std::time::SystemTime::from(when.timestamp())
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default();
+        }
+    }
+    let jitter = (uuid::Uuid::new_v4().as_u128() % 500) as u64;
+    Duration::from_millis((1000 << attempt.min(5)) + jitter)
+}
+
+/// Replace the interrupted attempt when the next attempt produces output.
+/// Tool-call fragments are never replayed and no tool runs before a complete response.
+pub(super) async fn receive(
+    llm: &LlmClient,
+    messages: &[Message],
+    tools: Option<&[Tool]>,
+    retries: usize,
+    mut on_attempt: impl FnMut(usize) -> Result<(), AgentError>,
+    mut on_delta: impl FnMut(&StreamDelta, usize) -> Result<(), AgentError>,
+) -> Result<Message, AgentError> {
+    let mut displayed: usize = 0;
+    let mut attempt = 0;
+    loop {
+        on_attempt(attempt + 1)?;
+        let mut saw_tool = false;
+        let result: Result<Message, AgentError> = async {
+            let mut stream = llm.chat_stream(messages, tools).await?;
+            let mut aggregate = DeltaAggregator::default();
+            let mut rewind = displayed;
+            while let Some(delta) = stream.next().await {
+                let delta = delta?;
+                saw_tool |= !delta.tool_calls.is_empty();
+                aggregate.push(&delta);
+                if saw_tool || delta.content.as_ref().is_some_and(|s| !s.is_empty()) {
+                    on_delta(&delta, rewind)?;
+                    displayed = displayed.saturating_sub(rewind)
+                        + delta.content.as_ref().map_or(0, String::len);
+                    rewind = 0;
+                } else {
+                    on_delta(&delta, 0)?;
+                }
+            }
+            if rewind > 0 {
+                on_delta(&StreamDelta::default(), rewind)?;
+            }
+            Ok(aggregate.into_message())
+        }
+        .await;
+        match result {
+            Err(AgentError::Llm(ref error))
+                if !saw_tool && attempt < retries && is_retryable(error) =>
+            {
+                tokio::time::sleep(delay(error, attempt)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn truncated_stream_retries_without_duplicate_text() {
+        use crate::test_support::{MockLlm, stream};
+        let delta = serde_json::json!({"content":"开始"});
+        let (code, partial) = stream(delta);
+        let response = (code, partial.replace("data: [DONE]", ""));
+        let mock = MockLlm::start(vec![
+            response,
+            stream(serde_json::json!({"content":"替代答案"})),
+        ])
+        .await;
+        let mut displayed = String::new();
+        let mut attempts = Vec::new();
+        let reply = receive(
+            &mock.client,
+            &[Message::user("test")],
+            None,
+            1,
+            |attempt| {
+                attempts.push(attempt);
+                Ok(())
+            },
+            |delta, rewind| {
+                displayed.truncate(displayed.len() - rewind);
+                if let Some(text) = &delta.content {
+                    displayed.push_str(text);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, [1, 2]);
+        assert_eq!(displayed, "替代答案");
+        assert_eq!(reply.content.as_deref(), Some(displayed.as_str()));
+    }
+
+    #[test]
+    fn rate_limit_honors_server_delay() {
+        let err = LlmError::Api {
+            status: 429,
+            body: String::new(),
+            retry_after: Some("19".into()),
+        };
+        assert_eq!(delay(&err, 0), Duration::from_secs(19));
+    }
+
     #[test]
     fn retryable_classification() {
         assert!(is_retryable(&LlmError::Api {
             status: 429,
+            retry_after: None,
             body: String::new()
         }));
         assert!(is_retryable(&LlmError::Api {
             status: 503,
+            retry_after: None,
             body: String::new()
         }));
         assert!(!is_retryable(&LlmError::Api {
             status: 400,
+            retry_after: None,
             body: String::new()
         }));
         assert!(!is_retryable(&LlmError::EmptyResponse));
@@ -49,7 +176,7 @@ mod tests {
 
     #[test]
     fn backoff_grows_exponentially() {
-        let delays = backoff_delays(3);
+        let delays: Vec<_> = (0..3).map(|i| delay(&LlmError::UnexpectedEof, i)).collect();
         assert_eq!(delays.len(), 3);
         assert!(
             delays[0] >= Duration::from_millis(1000) && delays[0] < Duration::from_millis(1500)

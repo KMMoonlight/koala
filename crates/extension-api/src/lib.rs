@@ -68,6 +68,15 @@ pub struct Response {
 
 pub trait Extension: Send + Sync {
     fn name(&self) -> &str;
+    fn connected(&self) -> bool {
+        true
+    }
+    fn needs_full_history(&self) -> bool {
+        true
+    }
+    fn subscribes(&self, _stage: Stage) -> bool {
+        true
+    }
     fn ui_enabled(&self) -> bool {
         false
     }

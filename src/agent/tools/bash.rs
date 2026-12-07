@@ -65,6 +65,7 @@ impl Tool for Bash {
             }
             let timeout =
                 Duration::from_secs(timeout.unwrap_or(if background { 3600 } else { 30 }));
+            let login = ctx.shared.login_shell;
             if background {
                 let id = ctx.background.register("bash", &command);
                 let bg = ctx.background.clone();
@@ -88,7 +89,7 @@ impl Tool for Bash {
                     }
                 };
                 let handle = tokio::spawn(async move {
-                    let outcome = run_command(&command, timeout).await;
+                    let outcome = run_shell(&command, timeout, login).await;
                     let (success, output) = match outcome {
                         Ok(o) => (o.success, o.text),
                         Err(e) => (false, e),
@@ -111,7 +112,7 @@ impl Tool for Bash {
                 ctx.background.attach(id, handle);
                 return ToolResult::ok(format!("background task #{id} started"));
             }
-            match run_command(&command, timeout).await {
+            match run_shell(&command, timeout, login).await {
                 Ok(out) => ToolResult::shell_output(out.text, out.success),
                 Err(e) => ToolResult::err(e),
             }
@@ -145,23 +146,29 @@ async fn capture(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<String> {
     Ok(text)
 }
 
+#[cfg(test)]
 async fn run_command(command: &str, timeout: Duration) -> Result<CommandOutput, String> {
-    let (mut child, _group) = super::super::process::spawn(
-        tokio::process::Command::new("bash")
-            .arg("-lc")
-            .arg(command)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped()),
-    )
-    .map_err(|e| format!("spawn failed: {e}"))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    run_shell(command, timeout, false).await
+}
+
+async fn run_shell(command: &str, timeout: Duration, login: bool) -> Result<CommandOutput, String> {
+    let mut shell = tokio::process::Command::new("bash");
+    shell
+        .arg(if login { "-lc" } else { "-c" })
+        .arg(command)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let (mut child, mut group) =
+        super::super::process::spawn(shell).map_err(|e| format!("spawn failed: {e}"))?;
+    let stdout = child.stdout().take().expect("piped stdout");
+    let stderr = child.stderr().take().expect("piped stderr");
     let (mut text, stderr, status) = tokio::time::timeout(timeout, async {
         tokio::try_join!(capture(stdout), capture(stderr), child.wait())
     })
     .await
     .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))?
     .map_err(|e| format!("command failed: {e}"))?;
+    group.completed();
     if !stderr.trim().is_empty() {
         text.push_str(&stderr);
     }
@@ -186,6 +193,7 @@ mod tests {
         let mut agent = crate::agent::Agent::new(&cfg).await.unwrap();
         let events = crate::agent::event::null_events();
         let mut ctx = ToolContext {
+            file_versions: Default::default(),
             graph: None,
             todos: &mut agent.todos,
             agent_memory: &agent.agent_memory,

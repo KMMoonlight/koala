@@ -154,6 +154,8 @@ pub struct PermissionsConfig {
     /// Explicit trusted tools in Ask When Need and Auto Edit.
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// Additional workspace-relative or absolute file and directory names requiring write approval.
+    pub protected_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -304,6 +306,8 @@ impl LlmConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    /// Absolute project roots explicitly trusted to supply local instructions and skills.
+    pub trusted_projects: Vec<PathBuf>,
     /// None means unlimited; zero disables tool execution.
     #[serde(deserialize_with = "deserialize_round_limit")]
     pub max_tool_rounds: Option<usize>,
@@ -313,6 +317,7 @@ pub struct AgentConfig {
     pub compact_threshold: usize,
     #[serde(deserialize_with = "deserialize_round_limit")]
     pub subagent_max_rounds: Option<usize>,
+    pub login_shell: bool,
     /// Directory where chat transcripts (session jsonl) are appended.
     /// Extensions can use the path supplied on successful root turn_end.
     pub session_dir: PathBuf,
@@ -327,10 +332,12 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            trusted_projects: Vec::new(),
             max_tool_rounds: None,
             max_retries: 5,
             compact_threshold: 75,
             subagent_max_rounds: None,
+            login_shell: false,
             session_dir: PathBuf::from(".koala/session"),
             memory_file: default_memory_file(),
             memory_read: true,

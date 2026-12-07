@@ -44,6 +44,10 @@ pub enum SessionCommand {
     StopTask(usize),
     /// Report the skills listing as `UiEvent::Info`.
     ShowSkills,
+    EnableExtension(String),
+    Mcp {
+        reconnect: Option<String>,
+    },
     /// Inspect the next memory index or change session-local read/write controls.
     Memory {
         control: Option<MemoryControl>,
@@ -151,6 +155,7 @@ pub enum UiEvent {
     Tasks(Vec<TaskView>),
     /// Streaming assistant text delta.
     Text(String),
+    RewindText(usize),
     ToolStart {
         id: String,
         name: String,
@@ -202,6 +207,7 @@ impl std::fmt::Debug for UiEvent {
             UiEvent::PlanMode(on) => write!(f, "PlanMode({on})"),
             UiEvent::Tasks(tasks) => write!(f, "Tasks({} items)", tasks.len()),
             UiEvent::BackgroundCount(n) => write!(f, "BackgroundCount({n})"),
+            UiEvent::RewindText(n) => write!(f, "RewindText({n})"),
             UiEvent::Text(t) => write!(f, "Text({t:?})"),
             UiEvent::ToolStart { name, .. } => write!(f, "ToolStart({name})"),
             UiEvent::ToolEnd { .. } => write!(f, "ToolEnd(..)"),

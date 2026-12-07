@@ -15,9 +15,22 @@ pub struct Skills {
 }
 
 impl Skills {
-    /// Scan `./skills/*/SKILL.md` and `~/.koala/skills/*/SKILL.md`.
+    /// Load user-installed global skills.
     pub fn load() -> Self {
-        let mut roots = vec![PathBuf::from("skills")];
+        Self::load_for_project(None)
+    }
+
+    pub fn load_for_project(project: Option<&std::path::Path>) -> Self {
+        let mut roots = Vec::new();
+        if let Some(project) = project {
+            let local = project.join(".koala/skills");
+            if local
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(project))
+            {
+                roots.push(local);
+            }
+        }
         if let Ok(dir) = crate::config::koala_dir() {
             roots.push(dir.join("skills"));
         }
@@ -63,6 +76,14 @@ fn scan_dir(root: &Path, out: &mut Vec<Skill>) {
     };
     for entry in entries.flatten() {
         let file = entry.path().join("SKILL.md");
+        if !file
+            .canonicalize()
+            .ok()
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(path, directory)| path.starts_with(directory))
+        {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };

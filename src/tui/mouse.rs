@@ -228,16 +228,16 @@ pub(super) fn handle(app: &mut App, event: MouseEvent) {
                 move_input(app, pointer);
                 app.input.start_selection();
                 app.mouse.dragging = Some(Target::Input);
-            } else if app.mouse.output_area.contains(pointer.into()) {
-                if let Some(anchor) = output_position(app, pointer) {
-                    app.transcript.scroll(Scroll::Up(0));
-                    app.mouse.output = Some(Selection {
-                        anchor,
-                        head: anchor,
-                        text: String::new(),
-                    });
-                    app.mouse.dragging = Some(Target::Output);
-                }
+            } else if app.mouse.output_area.contains(pointer.into())
+                && let Some(anchor) = output_position(app, pointer)
+            {
+                app.transcript.scroll(Scroll::Up(0));
+                app.mouse.output = Some(Selection {
+                    anchor,
+                    head: anchor,
+                    text: String::new(),
+                });
+                app.mouse.dragging = Some(Target::Output);
             }
             app.mouse.pointer = pointer;
         }
@@ -374,11 +374,9 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         && key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
-    if copy {
-        if let Some(text) = selected_text(app) {
-            clipboard::copy(app, text);
-            return true;
-        }
+    if copy && let Some(text) = selected_text(app) {
+        clipboard::copy(app, text);
+        return true;
     }
     if key.code == KeyCode::Esc
         && !blocked(app)
