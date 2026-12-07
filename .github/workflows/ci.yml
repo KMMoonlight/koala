@@ -4,6 +4,10 @@ on:
   push:
     branches: ['**']
   workflow_call:
+    inputs:
+      macos_runner:
+        type: string
+        default: macos-26-intel
 
 permissions:
   contents: read
@@ -13,7 +17,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os:
+          - ubuntu-24.04
+          - ${{ inputs.macos_runner || 'macos-26-intel' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

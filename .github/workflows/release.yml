@@ -9,6 +9,8 @@ permissions:
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
+    with:
+      macos_runner: macos-latest
   package:
     needs: ci
     runs-on: macos-latest
