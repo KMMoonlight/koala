@@ -284,7 +284,7 @@ fn streamed_text_is_batched_and_flushed_at_tool_boundary() {
 }
 
 #[tokio::test]
-async fn failed_automatic_summary_stops_requests_and_preserves_tool_progress() {
+async fn failed_tool_summary_truncates_only_the_wire_view_and_preserves_progress() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -298,6 +298,12 @@ async fn failed_automatic_summary_stops_requests_and_preserves_tool_progress() {
         if r["stream"] != true {
             return (500, "summary unavailable".into());
         }
+        if r["messages"]
+            .to_string()
+            .contains("[Tool result truncated]")
+        {
+            return stream(json!({"content":"continued after truncation"}));
+        }
         let round = seen.fetch_add(1, Ordering::SeqCst);
         tool_call("read", &format!("c{round}"), json!({"path":path}))
     })
@@ -307,7 +313,7 @@ async fn failed_automatic_summary_stops_requests_and_preserves_tool_progress() {
     let result = agent
         .run_turn("read repeatedly", event::null_events())
         .await;
-    assert!(matches!(result, Err(koala::agent::AgentError::Llm(_))));
+    assert_eq!(result.unwrap(), "continued after truncation");
     let path = std::fs::read_dir(&cfg.agent.session_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -318,6 +324,12 @@ async fn failed_automatic_summary_stops_requests_and_preserves_tool_progress() {
         saved.messages.iter().filter(|m| m.role == "tool").count(),
         calls.load(Ordering::SeqCst)
     );
+    assert!(saved.messages.iter().filter(|m| m.role == "tool").all(|m| {
+        m.content
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&"x".repeat(7000))
+    }));
     assert!(!saved.messages.iter().any(|m| {
         m.content
             .as_deref()

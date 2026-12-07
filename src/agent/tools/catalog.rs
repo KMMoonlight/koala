@@ -310,47 +310,75 @@ pub(crate) fn resolved_target(path: &std::path::Path) -> Option<std::path::PathB
 }
 
 pub(super) fn protected_path(path: &std::path::Path, write: bool) -> bool {
-    path.components().any(|part| {
-        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        matches!(
-            name.as_str(),
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".kube"
-                | ".koala"
-                | ".git"
-                | ".env"
-                | ".netrc"
-                | ".npmrc"
-                | ".git-credentials"
-                | "hosts.yml"
-                | "credentials"
-                | "credentials.json"
-                | "id_rsa"
-                | "id_dsa"
-                | "id_ed25519"
-                | "id_ecdsa"
-        ) || name.starts_with(".env")
-            || name.starts_with("id_")
-            || name.ends_with(".pem")
-            || name.ends_with(".key")
-            || (write && name.starts_with("agents") && name.ends_with(".md"))
-            || (write
-                && matches!(
+    path.ancestors()
+        .any(|part| protected_directory(part, write))
+        || (protected_filename(path, write) && !path.is_dir())
+}
+
+pub(super) fn protected_directory(path: &std::path::Path, write: bool) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".ssh" | ".aws" | ".gnupg" | ".kube" | ".koala" | ".git"
+    ) || (write && matches!(name.as_str(), ".vscode" | ".github" | ".husky"))
+}
+
+pub(super) fn protected_filename(path: &std::path::Path, write: bool) -> bool {
+    let Some(filename) = path.file_name() else {
+        return false;
+    };
+    let name = filename.to_string_lossy().to_ascii_lowercase();
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|p| p.to_str());
+    matches!(
+        name.as_str(),
+        ".netrc"
+            | ".npmrc"
+            | ".git-credentials"
+            | "credentials.json"
+            | "id_rsa"
+            | "id_dsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | ".env"
+            | ".envrc"
+    ) || (name == "hosts.yml" && parent.is_some_and(|p| p.eq_ignore_ascii_case("gh")))
+        || (name.starts_with(".env.")
+            && !matches!(
+                name.as_str(),
+                ".env.example" | ".env.sample" | ".env.template"
+            ))
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || (write
+            && ((name.starts_with("agents") && name.ends_with(".md"))
+                || (matches!(name.as_str(), "config" | "config.toml")
+                    && parent.is_some_and(|p| p.eq_ignore_ascii_case(".cargo")))
+                || matches!(
                     name.as_str(),
-                    ".envrc"
-                        | ".vscode"
-                        | ".github"
-                        | ".husky"
-                        | "agents.md"
-                        | "agents.override.md"
-                        | "claude.md"
+                    "claude.md"
                         | "build.rs"
+                        | "cargo.toml"
                         | "makefile"
                         | "package.json"
-                ))
-    })
+                        | "conftest.py"
+                        | ".pre-commit-config.yaml"
+                        | "justfile"
+                        | "taskfile.yml"
+                        | "taskfile.yaml"
+                        | ".bashrc"
+                        | ".bash_profile"
+                        | ".bash_login"
+                        | ".zshrc"
+                        | ".zshenv"
+                        | ".zprofile"
+                        | ".profile"
+                )))
 }
 
 fn shell_read_policy(
@@ -624,6 +652,44 @@ mod tests {
                     Policy::Ask
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sensitive_filenames_and_executable_configuration_are_scoped() {
+        use std::path::Path;
+        for path in [
+            "src/id_allocator.rs",
+            "pkg/id_gen/lib.rs",
+            "src/credentials/mod.rs",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "src/hosts.yml",
+        ] {
+            assert!(!protected_path(Path::new(path), false), "{path}");
+        }
+        for path in [
+            ".aws/credentials",
+            ".config/gh/hosts.yml",
+            "id_ed25519",
+            ".env.local",
+            "client.key",
+        ] {
+            assert!(protected_path(Path::new(path), false), "{path}");
+        }
+        for path in [
+            ".cargo/config",
+            ".cargo/config.toml",
+            "Cargo.toml",
+            "conftest.py",
+            ".pre-commit-config.yaml",
+            "justfile",
+            "Taskfile.yml",
+            "/home/example/.zshrc",
+        ] {
+            assert!(protected_path(Path::new(path), true), "{path}");
+            assert!(!protected_path(Path::new(path), false), "{path}");
         }
     }
 

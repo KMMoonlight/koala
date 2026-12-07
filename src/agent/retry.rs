@@ -34,23 +34,33 @@ pub fn is_retryable(err: &LlmError) -> bool {
     }
 }
 
-fn delay(error: &LlmError, attempt: usize) -> Duration {
+fn delay(error: &LlmError, attempt: usize) -> Result<Duration, AgentError> {
     if let LlmError::Api {
         retry_after: Some(value),
         ..
     } = error
     {
-        if let Ok(seconds) = value.trim().parse::<u32>() {
-            return Duration::from_secs(seconds.into());
-        }
-        if let Ok(when) = jiff::fmt::rfc2822::parse(value) {
-            return std::time::SystemTime::from(when.timestamp())
-                .duration_since(std::time::SystemTime::now())
-                .unwrap_or_default();
+        let raw = value.trim();
+        let wait = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            Some(Duration::from_secs(raw.parse().unwrap_or(u64::MAX)))
+        } else {
+            jiff::fmt::rfc2822::parse(raw).ok().map(|when| {
+                std::time::SystemTime::from(when.timestamp())
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default()
+            })
+        };
+        if let Some(wait) = wait {
+            if wait > Duration::from_secs(60) {
+                return Err(AgentError::RetryAfterTooLong {
+                    value: raw.to_owned(),
+                });
+            }
+            return Ok(wait);
         }
     }
     let jitter = (uuid::Uuid::new_v4().as_u128() % 500) as u64;
-    Duration::from_millis((1000 << attempt.min(5)) + jitter)
+    Ok(Duration::from_millis((1000 << attempt.min(5)) + jitter))
 }
 
 /// Replace the interrupted attempt when the next attempt produces output.
@@ -95,7 +105,7 @@ pub(super) async fn receive(
             Err(AgentError::Llm(ref error))
                 if !saw_tool && attempt < retries && is_retryable(error) =>
             {
-                tokio::time::sleep(delay(error, attempt)).await;
+                tokio::time::sleep(delay(error, attempt)?).await;
                 attempt += 1;
             }
             result => return result,
@@ -151,7 +161,23 @@ mod tests {
             body: String::new(),
             retry_after: Some("19".into()),
         };
-        assert_eq!(delay(&err, 0), Duration::from_secs(19));
+        assert_eq!(delay(&err, 0).unwrap(), Duration::from_secs(19));
+    }
+
+    #[test]
+    fn retry_after_rejects_excessive_seconds_and_http_dates() {
+        for value in [
+            "3600",
+            "184467440737095516160",
+            "Fri, 01 Jan 2100 00:00:00 GMT",
+        ] {
+            let error = LlmError::Api {
+                status: 503,
+                body: String::new(),
+                retry_after: Some(value.into()),
+            };
+            assert!(delay(&error, 0).unwrap_err().to_string().contains(value));
+        }
     }
 
     #[test]
@@ -176,7 +202,9 @@ mod tests {
 
     #[test]
     fn backoff_grows_exponentially() {
-        let delays: Vec<_> = (0..3).map(|i| delay(&LlmError::UnexpectedEof, i)).collect();
+        let delays: Vec<_> = (0..3)
+            .map(|i| delay(&LlmError::UnexpectedEof, i).unwrap())
+            .collect();
         assert_eq!(delays.len(), 3);
         assert!(
             delays[0] >= Duration::from_millis(1000) && delays[0] < Duration::from_millis(1500)

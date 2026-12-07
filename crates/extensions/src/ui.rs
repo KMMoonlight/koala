@@ -39,7 +39,10 @@ impl Hosted {
             .unwrap_or(0)
             >= 3
         {
-            return Err(format!("extension {} is disabled", self.name()));
+            return Err(format!(
+                "extension {0} is disabled; use /extensions enable {0}",
+                self.name()
+            ));
         }
         Ok(())
     }
@@ -115,9 +118,10 @@ impl Extension for Hosted {
         self.0.read_only(name)
     }
     fn hook<'a>(&'a self, stage: Stage, payload: &'a Value) -> ExtensionFuture<'a> {
-        Box::pin(
-            async move { self.response(self.0.hook(stage, payload).await?, Some(stage), false) },
-        )
+        Box::pin(async move {
+            self.enabled()?;
+            self.response(self.0.hook(stage, payload).await?, Some(stage), false)
+        })
     }
     fn execute<'a>(&'a self, name: &'a str, args: &'a Value) -> ExtensionFuture<'a> {
         Box::pin(async move {

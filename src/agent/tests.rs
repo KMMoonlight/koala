@@ -494,9 +494,14 @@ async fn prompt_and_tool_definitions_refresh_after_state_changes() {
     assert!(!system(&initial).contains("LIVE_TODO_MARKER"));
     assert!(!system(&initial).contains("LIVE_MEMORY_MARKER"));
     assert_eq!(system(&initial), system(&next));
+    assert_eq!(initial["messages"].as_array().unwrap().len(), 2);
+    let last = next["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "tool");
+    assert_eq!(last["tool_call_id"], "memory");
     let runtime = next["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
+    assert!(runtime.contains("<runtime_context>"));
     assert!(runtime.contains("<todos>\n1. [~] LIVE_TODO_MARKER"));
     assert!(runtime.contains("LIVE_MEMORY_MARKER"));
     for name in ["read", "bash", "edit", "write"] {

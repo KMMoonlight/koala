@@ -166,6 +166,7 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
                 .filter_map(|dir| directory_rules(dir, &mut result)),
         );
     }
+    let mut protected_entries = 0;
     let mut visited = 0;
     'entries: while let Some(entry) = walker.next() {
         if visited == MAX_ENTRIES || scanned_bytes >= MAX_SCAN_BYTES {
@@ -189,8 +190,15 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
                 .find(|matched| !matched.is_none())
                 .is_some_and(|matched| matched.is_ignore());
             let name = entry.file_name().to_string_lossy();
+            let protected = super::catalog::protected_directory(entry.path(), false)
+                || (!entry.file_type().is_dir()
+                    && super::catalog::protected_filename(entry.path(), false));
+            if protected {
+                protected_entries += 1;
+                result.skipped_files += 1;
+            }
             if ignored
-                || super::catalog::protected_path(std::path::Path::new(entry.file_name()), false)
+                || protected
                 || (!args.hidden && name.starts_with('.'))
                 || (entry.file_type().is_dir()
                     && matches!(name.as_ref(), "node_modules" | "target"))
@@ -263,6 +271,11 @@ fn search(args: GlobArgs, grep: Option<GrepArgs>) -> Result<String, String> {
                 break 'entries;
             }
         }
+    }
+    if protected_entries > 0 {
+        result.warnings.push(format!(
+            "Skipped {protected_entries} entries due to sensitive path rules."
+        ));
     }
     if result.truncated {
         result.warnings.push("Results incomplete: narrow path/pattern/glob or raise limit (maximum 1000). Scan and output budgets also apply.".into());
@@ -391,6 +404,43 @@ impl Tool for Grep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_sources_are_searchable_and_excluded_credentials_are_counted() {
+        let root =
+            std::env::temp_dir().join(format!("koala-search-sensitive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("credentials")).unwrap();
+        for name in [
+            "credentials/id_allocator.rs",
+            ".env.example",
+            ".env.local",
+            "id_ed25519",
+        ] {
+            std::fs::write(root.join(name), "needle").unwrap();
+        }
+        for grep in [false, true] {
+            let args = GlobArgs {
+                path: Some(root.to_string_lossy().into()),
+                pattern: "**/*".into(),
+                hidden: true,
+                no_ignore: true,
+                limit: None,
+            };
+            let query = grep.then(|| serde_json::from_value(json!({"pattern":"needle"})).unwrap());
+            let result: Value = serde_json::from_str(&search(args, query).unwrap()).unwrap();
+            assert_eq!(result["results"].as_array().unwrap().len(), 2);
+            assert!(result["results"].to_string().contains("id_allocator.rs"));
+            assert!(result["results"].to_string().contains(".env.example"));
+            assert_eq!(result["skipped_files"], 2);
+            assert!(
+                result["warnings"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Skipped 2")
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn search_honors_nested_ignore_rules_and_explicit_override() {

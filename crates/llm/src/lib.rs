@@ -75,6 +75,9 @@ impl From<genai::Error> for LlmError {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Message {
+    /// Set only on request copies with per-request context attached.
+    #[serde(skip)]
+    pub has_runtime_context: bool,
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -152,6 +155,7 @@ pub fn context_size(messages: &[Message]) -> usize {
         .map(|message| {
             let text = Message {
                 images: Vec::new(),
+                has_runtime_context: message.has_runtime_context,
                 role: message.role.clone(),
                 content: message.content.clone(),
                 reasoning_content: message.reasoning_content.clone(),

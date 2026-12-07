@@ -61,12 +61,19 @@ pub async fn list_model_names(connection: &Connection) -> Result<Vec<String>, Ll
 }
 
 fn request(
-    cache_system: bool,
+    cache_prefix: bool,
     messages: &[Message],
     tools: Option<&[Tool]>,
 ) -> Result<ChatRequest, LlmError> {
     let mut converted = Vec::with_capacity(messages.len());
-    for message in messages {
+    let history_end = messages.iter().rposition(|m| {
+        m.role != "system"
+            && !m.has_runtime_context
+            && (m.content.as_ref().is_some_and(|t| !t.is_empty())
+                || !m.images.is_empty()
+                || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()))
+    });
+    for (index, message) in messages.iter().enumerate() {
         let mut parts = Vec::new();
         for signature in &message.thought_signatures {
             parts.push(ContentPart::ThoughtSignature(signature.clone()));
@@ -100,7 +107,7 @@ fn request(
                 }));
             }
         }
-        if message.role == "tool" {
+        let converted_message = if message.role == "tool" {
             let id = message
                 .tool_call_id
                 .as_deref()
@@ -118,19 +125,23 @@ fn request(
             if let Some(name) = name {
                 response = response.with_fn_name(name);
             }
-            converted.push(ChatMessage::tool(response));
+            ChatMessage::tool(response)
         } else {
             let content = MessageContent::from_parts(parts);
-            converted.push(match message.role.as_str() {
-                "system" if cache_system => {
-                    ChatMessage::system(content).with_options(genai::chat::CacheControl::Ephemeral)
-                }
+            match message.role.as_str() {
                 "system" => ChatMessage::system(content),
                 "user" => ChatMessage::user(content),
                 "assistant" => ChatMessage::assistant(content),
                 role => return Err(LlmError::Stream(format!("unknown message role: {role}"))),
-            });
-        }
+            }
+        };
+        converted.push(
+            if cache_prefix && (message.role == "system" || history_end == Some(index)) {
+                converted_message.with_options(genai::chat::CacheControl::Ephemeral)
+            } else {
+                converted_message
+            },
+        );
     }
     let mut request = ChatRequest::new(converted);
     if let Some(tools) = tools {

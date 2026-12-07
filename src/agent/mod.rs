@@ -51,6 +51,8 @@ pub enum AgentError {
         #[source]
         source: std::io::Error,
     },
+    #[error("server requested Retry-After: {value}; automatic retry limit is 60 seconds")]
+    RetryAfterTooLong { value: String },
     #[error("llm.model is not configured")]
     MissingModel,
     #[error("invalid input: {0}")]

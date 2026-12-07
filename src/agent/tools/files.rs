@@ -37,12 +37,16 @@ impl Revision {
         }
         let mut hash = crate::agent::digest::Sha256::default();
         std::io::copy(&mut file, &mut hash)?;
+        Self::from_metadata(meta, hash.finish())
+    }
+
+    fn from_metadata(meta: std::fs::Metadata, sha256: [u8; 32]) -> std::io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
             modified: meta.modified()?,
             length: meta.len(),
-            sha256: hash.finish(),
+            sha256,
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
         })
@@ -71,9 +75,22 @@ impl FileVersions {
         };
         check().map_err(|e| e.to_string())?;
         atomic_write_checked(path, bytes, replace, check).map_err(|e| e.to_string())?;
+        // Use our own bytes, so an external change immediately after publication
+        // cannot silently become a revision the agent has read.
+        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let revision = std::fs::metadata(path).and_then(|meta| {
+            Revision::from_metadata(meta, digest.as_ref().try_into().expect("SHA-256 length"))
+        });
         let mut seen = self.0.lock();
         if seen.get(path) == expected.as_ref() {
-            seen.remove(path);
+            match revision {
+                Ok(stamp) => {
+                    seen.insert(path.to_owned(), stamp);
+                }
+                Err(_) => {
+                    seen.remove(path);
+                }
+            }
         }
         Ok(())
     }
@@ -543,7 +560,6 @@ mod tests {
         .await
         .unwrap();
         write().unwrap();
-        record_read(&versions, &path);
         std::fs::remove_file(&path).unwrap();
         assert!(write().is_err());
         assert!(!path.exists());
@@ -575,7 +591,6 @@ mod tests {
             },
         )
         .unwrap();
-        record_read(&versions, &path);
         let error = edit_file(
             &versions,
             EditArgs {
@@ -598,7 +613,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "甲 乙");
-        record_read(&versions, &path);
+        edit_file(
+            &versions,
+            EditArgs {
+                path: filename.clone(),
+                edits: vec![replacement("甲", "next")],
+            },
+        )
+        .unwrap();
         write_file(
             &versions,
             WriteArgs {

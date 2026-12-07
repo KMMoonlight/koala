@@ -382,7 +382,7 @@ Cmd+Enter 需要终端支持 Kitty 键盘协议并将 Command 修饰键传给程
 | Context compact | 每次主/子 Agent 请求前检查预算，超限压缩历史；也可 `/compact` 手动 |
 | Sub agents | `task` 工具派生子 Agent（独立上下文，不能再派孙 Agent），支持后台运行 |
 | Agent 私有记忆 | `agent.memory_file`（默认 `~/.koala/memory.json`），精炼索引注入 prompt；`remember` 更新/遗忘，`recall` 按需读取 |
-| 异常与重试 | 可恢复的网络错误按 Retry-After 或带抖动的指数退避重试，默认上限 5 次。流中断后再次请求，收到替代输出时会撤回本次尝试的半截回答，界面和日志同步更新，已收到工具调用片段时停止重试；工具错误作为结果回喂不中断循环 |
+| 异常与重试 | 可恢复的网络错误按 Retry-After 或带抖动的指数退避重试，默认上限 5 次。服务端要求等待超过 60 秒时会显示等待时间并结束本次请求。流中断后再次请求，收到替代输出时会撤回本次尝试的半截回答，界面和日志同步更新，已收到工具调用片段时停止重试；工具错误作为结果回喂不中断循环 |
 | 后台任务 | `bash` / `task` 加 `background=true`，`/tasks` 查看状态，完成自动通知 |
 
 `agent.compact_threshold` 是上下文占用百分比，默认 `75`（75%），合法范围为 `1..100`。
@@ -432,6 +432,8 @@ Bash 默认使用 `bash -c`。全局配置 `agent.login_shell = true` 可启用 
 工具摘要和使用规则来自工具目录，扩展及 MCP 工具也会列入；Plan 模式隐藏执行工具，
 子 Agent 不包含 task。记忆与 Todo 放在当次请求末尾，下一次请求会读取更新后的状态。
 技能只注入名称、描述和文件位置，通过 skill 工具按需获取正文。
+
+内置规则覆盖常见的密钥、构建配置、Git 钩子及 shell 启动文件。搜索结果会报告按敏感路径规则跳过的条目数。`.env.example`、`.env.sample` 和 `.env.template` 可作为普通项目模板读取。
 
 `permissions.protected_paths` 可增加需要确认写入的文件和目录，支持绝对路径和相对工作区的路径。
 
@@ -558,7 +560,7 @@ JSON 对象（无修改时 `{}`）；日志写 stderr。基础协议版本为 1�
 原 shell pre hook、plan mode 校验和权限确认，扩展不能通过改参数跳过审批。
 扩展工具不可覆盖内置工具，也不可与其他扩展重名。扩展工具在用户配置的 `extensions.read_only_tools` 按扩展名称授权后可在 Plan 模式使用；普通权限规则仍然适用。
 
-进程非零退出、非法 JSON 和超时均会报告。显式 block 会阻止操作。`extensions.required_hooks` 列出的扩展必须成功。普通 hook 出错会提示并跳过，连续失败三次后停用扩展，通过 `/extensions enable 名称` 恢复。AfterModel、AfterCompact 和 TurnEnd 的观察型回调可并发执行。
+进程非零退出、非法 JSON 和超时均会报告。显式 block 会阻止操作。`extensions.required_hooks` 列出的扩展必须成功。PreToolUse 检查出错会拦截本次工具调用。其他可选 hook 出错会提示并跳过。连续失败三次后以错误提示报告扩展停用；已停用扩展的 PreToolUse 继续拦截工具调用，直到用户通过 `/extensions enable 名称` 恢复扩展。AfterModel、AfterCompact 和 TurnEnd 的观察型回调可并发执行。
 post_tool_use / turn_end 失败只显示诊断，不抹掉已完成的结果。中断会杀死扩展进程组；
 强制中断不会保证调用 turn_end。子 Agent 继承已加载扩展和 plan mode，拥有独立轮次，
 不提供主会话转录路径。不要在子 Agent 的 turn_end 中假设 session_path 一定存在。

@@ -56,9 +56,16 @@ async fn anthropic_login_uses_native_messages_api_with_the_saved_key() {
     )
     .unwrap();
 
+    let mut per_request = Message::user("question with runtime data");
+    per_request.has_runtime_context = true;
     let answer = client
         .chat(
-            &[Message::system("Stable prefix"), Message::user("hi")],
+            &[
+                Message::system("Stable prefix"),
+                Message::user("hi"),
+                Message::assistant("earlier reply"),
+                per_request,
+            ],
             None,
         )
         .await
@@ -69,6 +76,10 @@ async fn anthropic_login_uses_native_messages_api_with_the_saved_key() {
     let payload: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(payload["system"][0]["text"], "Stable prefix");
+    let history = &payload["messages"][1]["content"][0];
+    assert_eq!(history["text"], "earlier reply");
+    assert_eq!(history["cache_control"]["type"], "ephemeral");
+    assert!(!payload["messages"][2].to_string().contains("cache_control"));
     assert!(request.starts_with("POST /v1/messages HTTP/1.1"));
     assert!(
         request

@@ -76,7 +76,11 @@ fn spawn_inner(agent: Agent, has_ui: bool) -> (SessionHandle, mpsc::UnboundedRec
         let mut asides = tokio::task::JoinSet::new();
         loop {
             for warning in shared.extensions.take_warnings() {
-                let _ = ev_tx.send(UiEvent::Note(warning));
+                let _ = ev_tx.send(if warning.suspended {
+                    UiEvent::Error(warning.message)
+                } else {
+                    UiEvent::Note(warning.message)
+                });
             }
             tokio::select! {
                 // Complete and drain an old operation before accepting another.

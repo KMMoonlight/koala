@@ -1,4 +1,5 @@
 use crate::llm::{LlmClient, LlmError, Message};
+use futures_util::{StreamExt, stream};
 
 /// Recent messages kept verbatim through compaction.
 pub const KEEP_RECENT: usize = 4;
@@ -72,6 +73,49 @@ pub(super) async fn compact_in_language(
         }
     }
     retained.reverse();
+    let mut captions = vec![Vec::new(); split];
+    let (caption_prompt, omitted) = match lang {
+        crate::i18n::Lang::Zh => (
+            "简述这张早前的图片，保留可见的文字和与任务有关的细节。",
+            "[早前的图片，已省略]",
+        ),
+        crate::i18n::Lang::En => (
+            "Describe this earlier image concisely, including visible text and details relevant to the task.",
+            "[Earlier image omitted]",
+        ),
+    };
+    let mut requests = Vec::new();
+    for (index, message) in history[..split].iter().enumerate() {
+        if retained.contains(&index) {
+            continue;
+        }
+        for image in &message.images {
+            requests.push(async move {
+                let request = Message::user_with_images(caption_prompt, vec![image.clone()]);
+                let caption = if crate::llm::context_size(std::slice::from_ref(&request))
+                    .saturating_add(4096)
+                    <= budget
+                {
+                    llm.chat(&[request], None)
+                        .await
+                        .ok()
+                        .and_then(|reply| reply.content)
+                } else {
+                    None
+                };
+                (
+                    index,
+                    caption
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| omitted.into()),
+                )
+            });
+        }
+    }
+    let descriptions = stream::iter(requests).buffered(3).collect::<Vec<_>>().await;
+    for (index, caption) in descriptions {
+        captions[index].push(caption);
+    }
     let mut transcript = String::new();
     for (index, m) in history[..split].iter().enumerate() {
         if let Some(calls) = &m.tool_calls {
@@ -83,24 +127,9 @@ pub(super) async fn compact_in_language(
             }
         }
         let mut content = m.display_content();
-        if !retained.contains(&index) {
-            for image in &m.images {
-                let prompt = match lang {
-                    crate::i18n::Lang::Zh => {
-                        "简述这张早前的图片，保留可见的文字和与任务有关的细节。"
-                    }
-                    crate::i18n::Lang::En => {
-                        "Describe this earlier image concisely, including visible text and details relevant to the task."
-                    }
-                };
-                let request = Message::user_with_images(prompt, vec![image.clone()]);
-                if crate::llm::context_size(std::slice::from_ref(&request)) + 4096 <= budget
-                    && let Some(caption) = llm.chat(&[request], None).await?.content
-                {
-                    content.push('\n');
-                    content.push_str(&caption);
-                }
-            }
+        for caption in &captions[index] {
+            content.push('\n');
+            content.push_str(caption);
         }
         if content.is_empty() {
             continue;
@@ -135,20 +164,37 @@ pub(super) async fn summarize(
     let mut remaining = transcript;
     let mut summary = String::new();
     while !remaining.is_empty() {
-        let mut end = remaining.len().min(MAX_SUMMARY_INPUT_BYTES);
-        let (rest, prompt) = loop {
-            while !remaining.is_char_boundary(end) {
-                end -= 1;
+        let mut batch = summary_prompt(instruction, &summary, remaining, budget);
+        if batch.is_none() && !summary.is_empty() {
+            // The running summary can itself fill the request. Condense it in
+            // bounded chunks before attempting the same unread fragment again.
+            let mut prior = summary.as_str();
+            let mut shorter = Vec::new();
+            while !prior.is_empty() {
+                let Some((rest, prompt)) = summary_prompt(
+                    "Condense this earlier summary in its own language. Keep only essential decisions, constraints, and pending tasks.",
+                    "",
+                    prior,
+                    budget,
+                ) else {
+                    return Ok(None);
+                };
+                let text = llm
+                    .chat(&[Message::user(prompt)], None)
+                    .await?
+                    .content
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                shorter.push(text);
+                prior = rest;
             }
-            if end == 0 {
-                return Ok(None);
-            }
-            let (batch, rest) = remaining.split_at(end);
-            let prompt = format!("{instruction}\n{summary}\n\n{batch}");
-            if crate::llm::context_size(&[Message::user(&prompt)]).saturating_add(4096) <= budget {
-                break (rest, prompt);
-            }
-            end /= 2;
+            summary = shorter.join("\n");
+            batch = summary_prompt(instruction, &summary, remaining, budget);
+        }
+        let Some((rest, prompt)) = batch else {
+            return Ok(None);
         };
         summary = llm
             .chat(&[Message::user(prompt)], None)
@@ -166,6 +212,34 @@ pub(super) async fn summarize(
     }
 
     Ok(Some(summary))
+}
+
+fn summary_prompt<'a>(
+    instruction: &str,
+    summary: &str,
+    remaining: &'a str,
+    budget: usize,
+) -> Option<(&'a str, String)> {
+    let prefix = format!(
+        "{instruction}\n<summary>{}</summary>\n<fragment>",
+        super::prompt::escape_xml(summary)
+    );
+    let mut end = remaining.len().min(MAX_SUMMARY_INPUT_BYTES);
+    while end > 0 {
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            break;
+        }
+        let (batch, rest) = remaining.split_at(end);
+        let prompt = format!("{prefix}{}</fragment>", super::prompt::escape_xml(batch));
+        if crate::llm::context_size(&[Message::user(&prompt)]).saturating_add(4096) <= budget {
+            return Some((rest, prompt));
+        }
+        end /= 2;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -243,6 +317,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unavailable_image_caption_does_not_abort_compaction() {
+        use crate::test_support::{MockLlm, reply};
+        let mut mock = MockLlm::start(vec![
+            (400, "no vision".into()),
+            reply(Message::assistant("summary")),
+        ])
+        .await;
+        let image: Message = serde_json::from_value(serde_json::json!({"role":"user","content":"question","images":[{"data_url":"data:image/png;base64,AQID","width":1,"height":1}]})).unwrap();
+        let mut history = vec![image, Message::assistant("answer"), Message::user("latest")];
+        assert!(
+            compact_in_language(&mock.client, &mut history, 1, 16_000, crate::i18n::Lang::En)
+                .await
+                .unwrap()
+        );
+        let _caption_request = mock.request().await;
+        assert!(
+            mock.request()
+                .await
+                .to_string()
+                .contains("[Earlier image omitted]")
+        );
+        assert_eq!(history.last().unwrap().content.as_deref(), Some("latest"));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_running_summary_is_condensed_before_the_next_fragment() {
+        use crate::test_support::{MockLlm, reply};
+        let mut mock = MockLlm::start(vec![
+            reply(Message::assistant("s".repeat(16_000))),
+            reply(Message::assistant("short")),
+            reply(Message::assistant("short")),
+            reply(Message::assistant("done")),
+        ])
+        .await;
+        // One full fragment plus a small tail. The first summary only fits as
+        // multiple fragments when submitted on its own.
+        let mut transcript = "a".repeat(20_000);
+        transcript.push_str("END");
+        let budget = 9_000;
+        let result = summarize(&mock.client, &transcript, "summarize", budget)
+            .await
+            .unwrap();
+        // Requests may have smaller initial chunks due to the token budget.
+        assert!(result.is_some());
+        let _first = mock.request().await;
+        assert!(
+            mock.request()
+                .await
+                .to_string()
+                .contains("Condense this earlier summary")
+        );
+    }
+
+    #[tokio::test]
     async fn long_unicode_history_is_compacted_without_panicking() {
         let mock = crate::test_support::MockLlm::start(vec![
             crate::test_support::reply(
@@ -293,13 +421,11 @@ mod tests {
                 request["messages"][0]["content"]
                     .as_str()
                     .unwrap()
-                    .split_once(if request == &first {
-                        "\n\n\n"
-                    } else {
-                        "prefix summary\n\n"
-                    })
+                    .split_once("<fragment>")
                     .unwrap()
                     .1
+                    .strip_suffix("</fragment>")
+                    .unwrap()
             })
             .collect::<String>();
         assert_eq!(

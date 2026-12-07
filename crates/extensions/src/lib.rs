@@ -7,12 +7,18 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookWarning {
+    pub message: String,
+    pub suspended: bool,
+}
+
 #[derive(Default)]
 pub struct Extensions {
     entries: std::sync::RwLock<Vec<Arc<dyn Extension>>>,
     failures: Arc<std::sync::Mutex<std::collections::HashMap<String, u8>>>,
     required_hooks: HashSet<String>,
-    warnings: std::sync::Mutex<Vec<String>>,
+    warnings: std::sync::Mutex<Vec<HookWarning>>,
     reserved: HashSet<String>,
 }
 impl Extensions {
@@ -109,17 +115,28 @@ impl Extensions {
             .iter()
             .any(|e| e.subscribes(Stage::BeforeModel) && e.needs_full_history())
     }
+    fn hook_entries(&self, stage: Stage) -> Vec<Arc<dyn Extension>> {
+        if stage == Stage::PreToolUse {
+            // A suspended policy must still prevent execution until explicitly re-enabled.
+            self.entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            self.active_entries()
+        }
+    }
     pub fn subscribes(&self, stage: Stage) -> bool {
-        self.active_entries().iter().any(|e| e.subscribes(stage))
+        self.hook_entries(stage).iter().any(|e| e.subscribes(stage))
     }
 
-    pub fn take_warnings(&self) -> Vec<String> {
+    pub fn take_warnings(&self) -> Vec<HookWarning> {
         std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()))
     }
     /// Ordered middleware: later extensions see the current arguments/result.
     pub async fn hook(&self, stage: Stage, mut payload: Value) -> Result<Response, String> {
         let mut combined = Response::default();
-        let entries = self.active_entries();
+        let entries = self.hook_entries(stage);
         let subscribed: Vec<_> = entries.iter().filter(|e| e.subscribes(stage)).collect();
         let observe = matches!(
             stage,
@@ -152,16 +169,27 @@ impl Extensions {
                     }
                     let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
                     let n = failures.entry(e.name().to_owned()).or_default();
+                    if *n >= 3 && stage == Stage::PreToolUse {
+                        return Err(message);
+                    }
                     *n = n.saturating_add(1);
-                    if *n == 3 {
+                    let suspended = *n == 3;
+                    if suspended {
                         message.push_str(&format!(
                             "; disabled after 3 consecutive failures. Use /extensions enable {}",
                             e.name()
                         ));
                     }
                     let mut warnings = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
-                    if warnings.len() < 16 && !warnings.contains(&message) {
-                        warnings.push(message);
+                    let warning = HookWarning {
+                        message: message.clone(),
+                        suspended,
+                    };
+                    if !warnings.contains(&warning) && (warnings.len() < 16 || suspended) {
+                        warnings.push(warning);
+                    }
+                    if stage == Stage::PreToolUse {
+                        return Err(message);
                     }
                     continue;
                 }
@@ -500,16 +528,29 @@ mod tests {
         let mut host = Extensions::default();
         host.register(Arc::new(Failing)).unwrap();
         for _ in 0..3 {
-            host.hook(Stage::PreToolUse, json!({})).await.unwrap();
+            host.hook(Stage::AfterModel, json!({})).await.unwrap();
         }
-        assert!(!host.subscribes(Stage::PreToolUse));
+        assert!(!host.subscribes(Stage::AfterModel));
+        assert!(host.subscribes(Stage::PreToolUse));
+        assert!(
+            host.hook(Stage::PreToolUse, json!({}))
+                .await
+                .unwrap_err()
+                .contains("disabled")
+        );
         assert!(
             host.take_warnings()
                 .iter()
-                .any(|m| m.contains("/extensions enable failing"))
+                .any(|w| w.suspended && w.message.contains("/extensions enable failing"))
         );
         host.enable("failing").unwrap();
         assert!(host.subscribes(Stage::PreToolUse));
+        assert!(
+            host.hook(Stage::PreToolUse, json!({}))
+                .await
+                .unwrap_err()
+                .contains("offline")
+        );
         host.required_hooks.insert("failing".into());
         assert!(host.hook(Stage::PreToolUse, json!({})).await.is_err());
     }
