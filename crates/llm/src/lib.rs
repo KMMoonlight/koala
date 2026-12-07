@@ -7,6 +7,37 @@ mod provider;
 
 pub type BoxedDeltaStream = BoxStream<'static, Result<StreamDelta, LlmError>>;
 
+/// Login presets, with Koala's compatibility transport and the two OpenAI APIs first.
+pub const PROVIDER_PRESETS: &[&str] = &[
+    "openai_compatible",
+    "openai",
+    "openai_resp",
+    "anthropic",
+    "gemini",
+    "deepseek",
+    "open_router",
+    "ollama",
+    "ollama_cloud",
+    "aihubmix",
+    "aliyun",
+    "baidu",
+    "bedrock_api",
+    "bigmodel",
+    "cohere",
+    "fireworks",
+    "github_copilot",
+    "groq",
+    "mimo",
+    "minimax",
+    "moonshot",
+    "nebius",
+    "opencode_go",
+    "together",
+    "vertex",
+    "xai",
+    "zai",
+];
+
 pub fn supports_provider(value: &str) -> bool {
     value == "openai_compatible" || genai::adapter::AdapterKind::from_lower_str(value).is_some()
 }
@@ -818,6 +849,26 @@ impl LlmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_cover_every_compiled_adapter_and_the_compatible_transport() {
+        use genai::adapter::AdapterKind;
+        use serde::de::value::{Error, U32Deserializer};
+
+        // genai has no adapter iterator. Serde indexes the enabled enum variants in order.
+        let mut expected = vec!["openai_compatible"];
+        for index in 0.. {
+            let Ok(kind) = AdapterKind::deserialize(U32Deserializer::<Error>::new(index)) else {
+                break;
+            };
+            expected.push(kind.as_lower_str());
+        }
+        let mut presets = PROVIDER_PRESETS.to_vec();
+        presets.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(presets, expected);
+        assert!(presets.iter().all(|name| supports_provider(name)));
+    }
 
     fn collect(events: Vec<Result<StreamDelta, LlmError>>) -> Vec<StreamDelta> {
         events.into_iter().map(Result::unwrap).collect()
