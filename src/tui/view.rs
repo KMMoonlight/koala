@@ -1,4 +1,5 @@
 use super::{App, logo, mouse, panels, permission, text, theme};
+use crate::agent::event::TodoState;
 use crate::i18n::{self, Key};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
@@ -6,12 +7,16 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
+    draw_chat(f, app, app.terminal_selection);
+}
+
+fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
     if let Some(form) = &mut app.login_form {
         form.draw(f);
         return;
     }
     if let Some(side) = &mut app.btw {
-        draw(f, &mut side.app);
+        draw_chat(f, &mut side.app, terminal_selection);
         return;
     }
     mouse::begin_frame(app, f.area());
@@ -28,13 +33,14 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     };
     let input_height = queue_height + (app.input.lines().len().clamp(1, 5) + 2) as u16;
     let todos = panels::todos(app);
-    let todo_height = if todos.is_empty() || app.transcript.detailed() {
-        0
-    } else {
-        (todos.len() + 1)
-            .min(5)
-            .min((area.height / 4).max(1) as usize) as u16
-    };
+    let todo_height =
+        if app.transcript.detailed() || todos.iter().all(|t| t.status == TodoState::Done) {
+            0
+        } else {
+            (todos.len() + 1)
+                .min(5)
+                .min((area.height / 4).max(1) as usize) as u16
+        };
     let menu_height = panels::menu_height(app);
     let extension_budget = if app.transcript.detailed() {
         0
@@ -113,7 +119,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         app.lang,
     );
     app.extension_ui.draw_status(f, rows[8]);
-    draw_statusbar(f, app, rows[9]);
+    draw_statusbar(f, app, rows[9], terminal_selection);
     // Modal overlays float over the transcript, dsh-TUI hosted-dialog style;
     // the composer and status bar stay visible underneath.
     if let Some((title, hint)) = panels::dialog_chrome(app) {
@@ -322,14 +328,17 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// Bottom bar: session metadata on the left, contextual key hints flushed
 /// right — the dsh-TUI status-row arrangement.
-fn draw_statusbar(f: &mut Frame, app: &App, area: Rect) {
+fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool) {
     if app.temporary {
         f.render_widget(
-            Paragraph::new(
-                app.hint
-                    .as_deref()
-                    .unwrap_or(i18n::text(app.lang, Key::BtwKeys)),
-            )
+            Paragraph::new(app.hint.as_deref().unwrap_or(i18n::text(
+                app.lang,
+                if terminal_selection {
+                    Key::TerminalSelectionActive
+                } else {
+                    Key::BtwKeys
+                },
+            )))
             .style(theme::key_hint()),
             area,
         );
@@ -342,10 +351,18 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect) {
         }
         crate::config::PermissionMode::NeverAsk => theme::error(),
     };
-    let mut spans = vec![
+    let mut spans = Vec::new();
+    if terminal_selection {
+        spans.push(Span::styled(
+            i18n::text(app.lang, Key::TerminalSelectionActive),
+            theme::accent(),
+        ));
+        spans.push(Span::styled(" · ", theme::muted()));
+    }
+    spans.extend([
         Span::styled(app.permission_mode.label(), permission_style),
         Span::styled(" · ", theme::text()),
-    ];
+    ]);
     if app.plan_mode {
         spans.push(Span::styled("Plan · ", theme::plan()));
     }
@@ -397,10 +414,12 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(left), area);
     let hint = if app.permission.is_some() || app.panel.is_some() {
         ""
-    } else if app.transcript.detailed() {
-        i18n::text(app.lang, Key::StatusBarHintBack)
     } else if let Some(hint) = &app.hint {
         hint.as_str()
+    } else if !terminal_selection && mouse::has_selection(app) {
+        i18n::text(app.lang, Key::SelectionCopyKeys)
+    } else if app.transcript.detailed() {
+        i18n::text(app.lang, Key::StatusBarHintBack)
     } else if app.transcript.unread() {
         i18n::text(app.lang, Key::StatusBarHintNewContent)
     } else if !app.transcript.following() {

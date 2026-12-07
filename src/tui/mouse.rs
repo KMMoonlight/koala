@@ -43,6 +43,25 @@ fn blocked(app: &App) -> bool {
     app.panel.is_some() || app.permission.is_some() || app.extension_ui.active()
 }
 
+pub(super) fn clear_selections(app: &mut App) {
+    app.mouse = State::default();
+    app.input.cancel_selection();
+    if let Some(side) = &mut app.btw {
+        clear_selections(&mut side.app);
+    }
+}
+
+pub(super) fn has_selection(app: &App) -> bool {
+    !blocked(app)
+        && (app
+            .mouse
+            .output
+            .as_ref()
+            .is_some_and(|s| !s.text.is_empty())
+            || !app.transcript.detailed()
+                && app.input.selection_range().is_some_and(|(a, b)| a != b))
+}
+
 pub(super) fn begin_frame(app: &mut App, frame: Rect) {
     let context = (app.lang, app.transcript.detailed());
     if app.mouse.frame != frame || app.mouse.context != Some(context) || blocked(app) {
@@ -376,6 +395,11 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
     if copy && let Some(text) = selected_text(app) {
         clipboard::copy(app, text);
+        return true;
+    }
+    // Some terminals forward Cmd+C even when the terminal owns the selection.
+    // TextArea ignores Super, so passing it through would type a literal "c".
+    if copy && key.modifiers.contains(KeyModifiers::SUPER) {
         return true;
     }
     if key.code == KeyCode::Esc

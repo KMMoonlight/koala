@@ -31,7 +31,9 @@ fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) {
             row,
             modifiers: KeyModifiers::NONE,
         }),
-    );
+        &mut Vec::new(),
+    )
+    .unwrap();
 }
 
 fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
@@ -254,6 +256,83 @@ fn output_copy_preserves_selected_spaces_and_complete_unicode() {
         mouse::selected_text(&app).as_deref(),
         Some("中文e\u{301}👩‍💻  ")
     );
+}
+
+#[test]
+fn pressing_the_copy_modifier_keeps_the_output_selection() {
+    use crossterm::event::ModifierKeyCode;
+    let (session, mut commands) = SessionHandle::test_channel();
+    let mut app = App::new(session);
+    app.busy = true;
+    app.push(EntryKind::Assistant("selected text".into()));
+    let frame = render(&mut app, 80, 24);
+    let (x, y) = locate(&frame, "selected text");
+    drag(&mut app, (x, y), (x + 8, y));
+    let (_send, receive) = oneshot::channel();
+    app.clipboard_copy_pending = Some(receive);
+    for (modifier, flags) in [
+        (ModifierKeyCode::LeftControl, KeyModifiers::CONTROL),
+        (ModifierKeyCode::LeftSuper, KeyModifiers::SUPER),
+    ] {
+        for code in [KeyCode::Modifier(modifier), KeyCode::Char('c')] {
+            handle_terminal_event(
+                &mut app,
+                Event::Key(KeyEvent::new(code, flags)),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        }
+        assert_eq!(mouse::selected_text(&app).as_deref(), Some("selected"));
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_selection_releases_mouse_capture_and_restores_dragging() {
+    use crossterm::Command;
+    let (session, mut commands) = SessionHandle::test_channel();
+    let mut app = App::new(session);
+    app.input.insert_str("draft text");
+    app.push(EntryKind::Assistant("answer text".into()));
+    let frame = render(&mut app, 80, 24);
+    let from = locate(&frame, "answer text");
+    let to = (from.0 + 6, from.1);
+    drag(&mut app, from, to);
+    assert_eq!(mouse::selected_text(&app).as_deref(), Some("answer"));
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    let mut bytes = Vec::new();
+    handle_terminal_event(&mut app, Event::Key(f2), &mut bytes).unwrap();
+    let mut expected = String::new();
+    crossterm::event::DisableMouseCapture
+        .write_ansi(&mut expected)
+        .unwrap();
+    assert_eq!(bytes, expected.as_bytes());
+    assert!(app.terminal_selection);
+    let frame = render(&mut app, 80, 24);
+    locate(&frame, "F2");
+    let input = locate(&frame, "draft text");
+    let end = (input.0 + 5, input.1);
+    drag(&mut app, input, end);
+    assert!(mouse::selected_text(&app).is_none());
+    handle_terminal_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)),
+        &mut bytes,
+    )
+    .unwrap();
+    assert_eq!(app.input.lines(), ["draft text"]);
+    handle_terminal_event(&mut app, Event::Key(f2), &mut bytes).unwrap();
+    crossterm::event::EnableMouseCapture
+        .write_ansi(&mut expected)
+        .unwrap();
+    assert_eq!(bytes, expected.as_bytes());
+    assert!(!app.terminal_selection);
+    render(&mut app, 80, 24);
+    drag(&mut app, input, end);
+    assert_eq!(mouse::selected_text(&app).as_deref(), Some("draft"));
+    assert_eq!(app.input.lines(), ["draft text"]);
+    assert!(commands.try_recv().is_err());
 }
 
 #[test]

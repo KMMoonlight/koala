@@ -536,11 +536,7 @@ pub(super) fn draw_todos(f: &mut Frame, app: &App, area: Rect) {
     let done = items.iter().filter(|t| t.status == TodoState::Done).count();
     let mut lines = vec![Line::styled(
         format!("▾ {done}/{}", items.len()),
-        if done == items.len() {
-            theme::success()
-        } else {
-            theme::accent()
-        },
+        theme::accent(),
     )];
     let ordered = ordered_todos(app);
     let capacity = area.height.saturating_sub(1) as usize;

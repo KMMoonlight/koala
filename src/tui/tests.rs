@@ -1403,7 +1403,9 @@ fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind) {
             row: 5,
             modifiers: KeyModifiers::NONE,
         }),
-    );
+        &mut Vec::new(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1592,6 +1594,47 @@ fn todo_shortcut_shows_full_list_without_opening_tool_details() {
         KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
     );
     assert!(app.transcript.detailed());
+}
+
+#[test]
+fn completed_todos_release_the_pinned_rows_after_updates_and_restore() {
+    use crate::agent::event::{TodoState, TodoView};
+    use crate::agent::plan::{TodoItem, TodoStatus};
+    use crate::agent::work::Trace;
+
+    let mut app = app();
+    let history = "conversation line\n".repeat(30);
+    app.push(EntryKind::User(history.clone()));
+    let without_todos = render(&mut app, 80, 24);
+    let todo = |status| TodoView {
+        content: "review changes".into(),
+        status,
+    };
+
+    handle_ui_event(&mut app, UiEvent::Todos(vec![todo(TodoState::InProgress)]));
+    assert!(render(&mut app, 80, 24).contains("▾ 0/1"));
+    handle_ui_event(&mut app, UiEvent::Todos(vec![todo(TodoState::Done)]));
+    assert_eq!(render(&mut app, 80, 24), without_todos);
+
+    handle_ui_event(
+        &mut app,
+        UiEvent::WorkRestored(vec![
+            Trace::User(history),
+            Trace::Todos(vec![TodoItem {
+                content: "review changes".into(),
+                status: TodoStatus::Done,
+            }]),
+        ]),
+    );
+    assert_eq!(render(&mut app, 80, 24), without_todos);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+    );
+    assert!(render(&mut app, 80, 24).contains("✓ review changes"));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    handle_ui_event(&mut app, UiEvent::Todos(vec![todo(TodoState::Pending)]));
+    assert!(render(&mut app, 80, 24).contains("▾ 0/1"));
 }
 
 #[test]
