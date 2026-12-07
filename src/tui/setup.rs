@@ -1,22 +1,12 @@
-use crate::{config::Config, i18n::Lang};
+use crate::{config::Config, i18n::Lang, llm::PROVIDER_PRESETS};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
-    style::{Color, Style},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    style::{Color, Modifier, Style},
+    widgets::{Block, Borders, List, ListState, Paragraph, Wrap},
 };
 use tui_textarea::TextArea;
-
-const COMMON_PROVIDERS: &[&str] = &[
-    "openai_compatible",
-    "openai",
-    "anthropic",
-    "gemini",
-    "deepseek",
-    "open_router",
-    "ollama",
-];
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Action {
@@ -29,6 +19,7 @@ pub(super) struct Form {
     initial: [String; 4],
     locked: [bool; 4],
     selected: usize,
+    preset_selection: Option<usize>,
     lang: Lang,
     error: Option<String>,
 }
@@ -52,6 +43,7 @@ impl Form {
             ],
             locked,
             selected: 0,
+            preset_selection: None,
             lang: cfg.lang,
             error: None,
         }
@@ -95,6 +87,53 @@ impl Form {
     }
     pub(super) fn handle(&mut self, event: Event) -> Action {
         let previous_provider = self.fields[0].lines()[0].clone();
+        let action = match self.preset_selection {
+            Some(index) => self.handle_preset(index, event),
+            None => self.handle_fields(event),
+        };
+        if self.fields[0].lines()[0] != previous_provider {
+            self.clear_previous_connection();
+        }
+        action
+    }
+    fn preset_index(&self) -> Option<usize> {
+        PROVIDER_PRESETS
+            .iter()
+            .position(|&name| name == self.fields[0].lines()[0])
+    }
+    fn adjacent_preset(current: Option<usize>, forward: bool) -> usize {
+        let len = PROVIDER_PRESETS.len();
+        if forward {
+            current.map_or(0, |i| (i + 1) % len)
+        } else {
+            current.map_or(len - 1, |i| (i + len - 1) % len)
+        }
+    }
+    fn handle_preset(&mut self, index: usize, event: Event) -> Action {
+        if let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+        {
+            match key.code {
+                KeyCode::Up | KeyCode::Down => {
+                    self.preset_selection = Some(Self::adjacent_preset(
+                        Some(index),
+                        key.code == KeyCode::Down,
+                    ));
+                }
+                KeyCode::Enter => {
+                    self.fields[0] = TextArea::new(vec![PROVIDER_PRESETS[index].into()]);
+                    self.preset_selection = None;
+                }
+                KeyCode::Esc | KeyCode::F(2) => self.preset_selection = None,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Action::Cancel;
+                }
+                _ => {}
+            }
+        }
+        Action::Continue
+    }
+    fn handle_fields(&mut self, event: Event) -> Action {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 match key.code {
@@ -109,20 +148,13 @@ impl Form {
                     KeyCode::BackTab | KeyCode::Up => self.selected = (self.selected + 3) % 4,
                     KeyCode::Enter if self.selected == 3 => return self.submit(),
                     KeyCode::Enter => self.selected += 1,
+                    KeyCode::F(2) if self.selected == 0 && !self.locked[0] => {
+                        self.preset_selection = Some(self.preset_index().unwrap_or(0));
+                    }
                     KeyCode::Left | KeyCode::Right if self.selected == 0 && !self.locked[0] => {
-                        let current = self.fields[0].lines()[0].as_str();
-                        let index = COMMON_PROVIDERS
-                            .iter()
-                            .position(|provider| *provider == current);
-                        let next = match key.code {
-                            KeyCode::Right => {
-                                index.map(|i| (i + 1) % COMMON_PROVIDERS.len()).unwrap_or(0)
-                            }
-                            _ => index
-                                .map(|i| (i + COMMON_PROVIDERS.len() - 1) % COMMON_PROVIDERS.len())
-                                .unwrap_or(COMMON_PROVIDERS.len() - 1),
-                        };
-                        self.fields[0] = TextArea::new(vec![COMMON_PROVIDERS[next].into()]);
+                        let next =
+                            Self::adjacent_preset(self.preset_index(), key.code == KeyCode::Right);
+                        self.fields[0] = TextArea::new(vec![PROVIDER_PRESETS[next].into()]);
                     }
                     // Keep all fields single-line; clipboard paste is handled below.
                     KeyCode::Char(_)
@@ -141,27 +173,54 @@ impl Form {
             }
             _ => {}
         }
-        if self.fields[0].lines()[0] != previous_provider {
-            // Credentials and model IDs belong to the previous provider. Avoid
-            // silently sending its key to the newly chosen provider.
-            for index in 1..4 {
-                if !self.locked[index] && self.fields[index].lines()[0] == self.initial[index] {
-                    let replacement =
-                        if index == 1 && self.fields[0].lines()[0] == "openai_compatible" {
-                            "https://api.openai.com/v1"
-                        } else {
-                            ""
-                        };
-                    self.fields[index] = TextArea::new(vec![replacement.into()]);
-                    if index == 2 {
-                        self.fields[index].set_mask_char('*');
-                    }
+        Action::Continue
+    }
+    fn clear_previous_connection(&mut self) {
+        // Credentials and model IDs belong to the previous provider. Avoid
+        // silently sending its key to the newly chosen provider.
+        for index in 1..4 {
+            if !self.locked[index] && self.fields[index].lines()[0] == self.initial[index] {
+                let replacement = if index == 1 && self.fields[0].lines()[0] == "openai_compatible"
+                {
+                    "https://api.openai.com/v1"
+                } else {
+                    ""
+                };
+                self.fields[index] = TextArea::new(vec![replacement.into()]);
+                if index == 2 {
+                    self.fields[index].set_mask_char('*');
                 }
             }
         }
-        Action::Continue
     }
     pub(super) fn draw(&mut self, frame: &mut Frame) {
+        if let Some(index) = self.preset_selection {
+            let block = Block::bordered()
+                .title(format!(
+                    "{} ({}/{})",
+                    self.text("Provider presets", "服务商预设"),
+                    index + 1,
+                    PROVIDER_PRESETS.len()
+                ))
+                .title_bottom(self.text(
+                    "↑↓ select · Enter confirm · Esc back",
+                    "↑↓ 选择 · Enter 确认 · Esc 返回",
+                ));
+            let list = List::new(PROVIDER_PRESETS.iter().copied())
+                .block(block)
+                .highlight_symbol("› ")
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
+            frame.render_stateful_widget(
+                list,
+                frame.area(),
+                &mut ListState::default().with_selected(Some(index)),
+            );
+            return;
+        }
         let areas = Layout::vertical([
             Constraint::Length(5),
             Constraint::Length(3),
@@ -173,8 +232,8 @@ impl Form {
         .margin(1)
         .split(frame.area());
         frame.render_widget(Paragraph::new(self.text(
-            "Koala /login — provider setup\nProvider: openai_compatible, openai, anthropic, gemini, deepseek, open_router, ollama... Native providers may leave base_url empty.",
-            "Koala /login — 模型服务配置\nProvider 示例：openai_compatible、openai、anthropic、gemini、deepseek、open_router、ollama。原生服务可留空 base_url。",
+            "Koala /login — provider setup\nIn the provider field, press F2 to browse all presets or type a provider name. Native providers may leave base_url empty.",
+            "Koala /login — 模型服务配置\n在 provider 栏按 F2 浏览全部预设，也可直接输入名称。原生服务可留空 base_url。",
         )).wrap(Wrap { trim: false }), areas[0]);
         for (i, label) in ["provider", "base_url", "api_key", "model"]
             .iter()
@@ -198,7 +257,7 @@ impl Form {
             );
             self.fields[i].set_cursor_line_style(Style::default());
             self.fields[i].set_cursor_style(if self.selected == i && !self.locked[i] {
-                Style::default().add_modifier(ratatui::style::Modifier::REVERSED)
+                Style::default().add_modifier(Modifier::REVERSED)
             } else {
                 Style::default()
             });
@@ -335,9 +394,47 @@ mod tests {
         form.handle(key(KeyCode::Right));
         form.handle(key(KeyCode::Right));
         let values = form.values();
-        assert_eq!(values[0], "anthropic");
+        assert_eq!(values[0], "openai_resp");
         assert!(values[1].is_empty());
         assert!(values[2].is_empty());
         assert!(values[3].is_empty());
+    }
+
+    #[test]
+    fn provider_field_cycles_through_all_presets_in_both_directions() {
+        let mut form = Form::new(&Config::default(), [false; 4]);
+        for &provider in PROVIDER_PRESETS {
+            assert_eq!(form.values()[0], provider);
+            form.handle(key(KeyCode::Right));
+        }
+        assert_eq!(form.values()[0], PROVIDER_PRESETS[0]);
+        for &provider in PROVIDER_PRESETS.iter().rev() {
+            form.handle(key(KeyCode::Left));
+            assert_eq!(form.values()[0], provider);
+        }
+    }
+
+    #[test]
+    fn browsing_presets_only_changes_the_connection_on_confirmation() {
+        let mut cfg = Config::default();
+        cfg.llm.provider = "openai".into();
+        cfg.llm.api_key = "existing-key".into();
+        cfg.llm.model = "existing-model".into();
+        let mut form = Form::new(&cfg, [false; 4]);
+        let initial = form.values();
+        form.handle(key(KeyCode::F(2)));
+        form.handle(key(KeyCode::Down));
+        form.handle(key(KeyCode::Esc));
+        assert_eq!(form.values(), initial);
+        form.handle(key(KeyCode::F(2)));
+        form.handle(key(KeyCode::Down));
+        form.handle(key(KeyCode::Enter));
+        assert_eq!(form.values(), ["openai_resp", "", "", ""]);
+
+        let mut locked = Form::new(&cfg, [true; 4]);
+        locked.handle(key(KeyCode::F(2)));
+        locked.handle(key(KeyCode::Right));
+        assert!(locked.preset_selection.is_none());
+        assert_eq!(locked.values(), initial);
     }
 }

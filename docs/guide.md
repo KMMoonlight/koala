@@ -6,7 +6,7 @@
 首次运行 `koala`（或 `koala chat`）时自动创建此文件，无需手动复制模板；安装命令本身不写入配置。
 如果模型连接尚未配置，Koala 会先展示设置表单，填写 `provider`、`base_url`、`api_key` 和 `model`。
 对原生 provider（如 `anthropic`、`gemini`、`openai`、`deepseek`、`open_router`），`base_url` 可留空以使用默认地址；旧配置继续使用 `openai_compatible`。
-API Key 隐藏显示，免密服务可留空；Tab 或上下方向键切换字段，provider 字段可用左右方向键选择常见服务商，也可直接输入名称。Enter 进入下一项并在最后一项保存，
+API Key 隐藏显示，免密服务可留空。Tab 或上下方向键切换字段。在 provider 栏按 F2 浏览全部预设，用上下方向键选择，Enter 确认，Esc 返回。也可用左右方向键逐项切换或直接输入名称。OpenAI Chat Completions 对应 `openai`，OpenAI Responses 对应 `openai_resp`。在表单中按 Enter 进入下一项并在最后一项保存，
 Ctrl-S 可直接保存，Esc / Ctrl-C 退出，下次启动继续配置。保存后直接进入对话，无需重启。
 表单校验 URL 格式和必填模型名，不发送联网验证请求。保存失败时留在表单内，可重试或退出。
 
