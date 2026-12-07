@@ -18,7 +18,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       UPDATE_HOMEBREW: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup target add aarch64-apple-darwin
       - run: cargo build --release --locked --target aarch64-apple-darwin
       - name: Package the Homebrew archive

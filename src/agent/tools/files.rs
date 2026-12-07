@@ -2,13 +2,13 @@
 use super::{Tool, ToolContext, ToolResult};
 use crate::agent::file_io::atomic_write_checked;
 use crate::i18n::{self, Key, Lang};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 const MAX_READ_BYTES: usize = 32 * 1024;
@@ -54,8 +54,7 @@ pub struct FileVersions(Mutex<std::collections::HashMap<PathBuf, Revision>>);
 
 impl FileVersions {
     fn publish(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-        let mut seen = self.0.lock().map_err(|e| e.to_string())?;
-        let expected = seen.get(path);
+        let expected = self.0.lock().get(path).cloned();
         let replace = path.try_exists().map_err(|e| e.to_string())?;
         let check = || {
             let current = match Revision::read(path) {
@@ -63,7 +62,7 @@ impl FileVersions {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
-            if current.as_ref() != expected {
+            if current != expected {
                 return Err(std::io::Error::other(
                     "file is new to this session or has changed; read the file again before writing",
                 ));
@@ -72,7 +71,10 @@ impl FileVersions {
         };
         check().map_err(|e| e.to_string())?;
         atomic_write_checked(path, bytes, replace, check).map_err(|e| e.to_string())?;
-        seen.remove(path);
+        let mut seen = self.0.lock();
+        if seen.get(path) == expected.as_ref() {
+            seen.remove(path);
+        }
         Ok(())
     }
 }
@@ -223,7 +225,7 @@ async fn read_versioned(versions: &FileVersions, args: ReadArgs) -> Result<Strin
             {
                 // This read observed the deletion. A later write may create the
                 // file again, but cannot overwrite a concurrent recreation.
-                versions.0.lock().map_err(|e| e.to_string())?.remove(&path);
+                versions.0.lock().remove(&path);
             }
             return Err(error.to_string());
         }
@@ -244,11 +246,7 @@ async fn read_versioned(versions: &FileVersions, args: ReadArgs) -> Result<Strin
     if stamp().await? != before {
         return Err("file changed during read; read it again".into());
     }
-    versions
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(path, before);
+    versions.0.lock().insert(path, before);
     Ok(text)
 }
 
@@ -303,7 +301,7 @@ fn mutation_target(path: &str) -> Result<PathBuf, String> {
 }
 
 fn edit_file(versions: &FileVersions, args: EditArgs) -> Result<String, String> {
-    let _guard = MUTATIONS.lock().map_err(|e| e.to_string())?;
+    let _guard = MUTATIONS.lock();
     let path = mutation_target(&args.path)?;
     let original = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let updated = apply_edits(&original, &args.edits)?;
@@ -316,7 +314,7 @@ fn edit_file(versions: &FileVersions, args: EditArgs) -> Result<String, String> 
 }
 
 fn write_file(versions: &FileVersions, args: WriteArgs) -> Result<String, String> {
-    let _guard = MUTATIONS.lock().map_err(|e| e.to_string())?;
+    let _guard = MUTATIONS.lock();
     let path = mutation_target(&args.path)?;
     let parent = path.parent().ok_or("file has no parent directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -456,7 +454,6 @@ mod tests {
         versions
             .0
             .lock()
-            .unwrap()
             .insert(path.canonicalize().unwrap(), Revision::read(path).unwrap());
     }
 

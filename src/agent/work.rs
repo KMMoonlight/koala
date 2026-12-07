@@ -1,12 +1,13 @@
 //! Durable work journal, separate from the conversation transcript.
 use super::{event::*, plan::TodoItem};
 use crate::llm::Message;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,10 +143,7 @@ impl Journal {
 
     pub fn load_at(&self, turn: Option<&str>, after: bool) -> Result<Option<State>, String> {
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| "journal lock poisoned".to_string())?;
+            let mut writer = self.lock.lock();
             self.flush_text(&mut writer).map_err(|e| e.to_string())?;
             let metadata = match fs::symlink_metadata(&self.path) {
                 Ok(m) => m,
@@ -439,10 +437,7 @@ impl Journal {
 
     fn append(&self, entry: Entry) -> std::io::Result<()> {
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+            let mut writer = self.lock.lock();
             self.flush_text(&mut writer)?;
             self.append_locked(&mut writer, entry)
         })
@@ -451,10 +446,7 @@ impl Journal {
     pub fn trace(&self, trace: Trace) -> std::io::Result<()> {
         journal_io(|| {
             if let Trace::Text(text) = trace {
-                let mut writer = self
-                    .lock
-                    .lock()
-                    .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+                let mut writer = self.lock.lock();
                 writer.text.push_str(&text);
                 // Batch stream fragments; tool/context boundaries and load flush too.
                 // An abrupt process crash can lose the most recent <4KB fragment.
@@ -475,10 +467,7 @@ impl Journal {
         mode: crate::config::PermissionMode,
     ) -> std::io::Result<()> {
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+            let mut writer = self.lock.lock();
             if !writer.permission_mode_saved {
                 self.flush_text(&mut writer)?;
                 self.append_locked(&mut writer, Entry::PermissionMode(mode))?;
@@ -507,10 +496,7 @@ impl Journal {
     }
     pub fn navigate(&self, current: Option<String>, state: &State) -> std::io::Result<()> {
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+            let mut writer = self.lock.lock();
             self.flush_text(&mut writer)?;
             self.append_locked(
                 &mut writer,
@@ -531,10 +517,7 @@ impl Journal {
     pub fn tool_definitions(&self, tools: &[crate::llm::Tool]) -> std::io::Result<String> {
         let hash = super::digest::json_hash(&tools)?;
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+            let mut writer = self.lock.lock();
             if !writer.tool_hashes.contains(&hash) {
                 self.flush_text(&mut writer)?;
                 self.append_locked(
@@ -557,10 +540,7 @@ impl Journal {
         value: serde_json::Value,
     ) -> std::io::Result<()> {
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+            let mut writer = self.lock.lock();
             if writer.graph.get(id).is_none() {
                 return Err(std::io::Error::other(format!("unknown graph node {id}")));
             }
@@ -582,10 +562,7 @@ impl Journal {
 
     pub fn graph_node(&self, node: super::graph::Node) -> std::io::Result<()> {
         journal_io(|| {
-            let mut writer = self
-                .lock
-                .lock()
-                .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
+            let mut writer = self.lock.lock();
             self.flush_text(&mut writer)?;
             self.append_locked(
                 &mut writer,
@@ -606,27 +583,15 @@ impl Journal {
     }
 
     pub fn graph_get(&self, id: &str) -> Option<super::graph::Node> {
-        self.lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .graph
-            .get(id)
-            .cloned()
+        self.lock.lock().graph.get(id).cloned()
     }
 
     pub fn has_trace(&self) -> bool {
-        self.lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .has_trace
+        self.lock.lock().has_trace
     }
 
     pub fn graph_snapshot(&self) -> super::graph::Graph {
-        self.lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .graph
-            .clone()
+        self.lock.lock().graph.clone()
     }
 
     pub(super) fn task_update(&self, task: TaskView) -> std::io::Result<()> {
@@ -641,6 +606,26 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_writer_does_not_disable_later_checkpoints() {
+        let root = std::env::temp_dir().join(format!("koala-journal-{}", uuid::Uuid::new_v4()));
+        let journal = Journal::new(root.join("session.work"));
+        journal.context(&[Message::user("first")], &[]).unwrap();
+        std::thread::scope(|threads| {
+            let interrupted = threads.spawn(|| {
+                let _writer = journal.lock.lock();
+                panic!("interrupted writer");
+            });
+            assert!(interrupted.join().is_err());
+        });
+        let messages = [Message::user("first"), Message::assistant("second")];
+        journal.context(&messages, &[]).unwrap();
+        let replay = Journal::new(journal.path.clone()).load().unwrap().unwrap();
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[1].content.as_deref(), Some("second"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn crash_tail_is_ignored_and_repaired_without_losing_committed_state() {
