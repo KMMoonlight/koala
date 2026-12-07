@@ -635,12 +635,12 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
         StatusBarHintNewContent => ("● new content · Ctrl+End", "● 新内容 · Ctrl+End"),
         StatusBarHintBottom => ("Ctrl+End to the bottom", "Ctrl+End 回到底部"),
         StatusBarHintHelp => ("? help", "? 帮助"),
-        PermissionTitle => (" approval · this once ", " 权限确认 · 仅本次 "),
-        AllowBadge => (" allow ", " 允许 "),
-        DenyBadge => (" deny ", " 拒绝 "),
+        PermissionTitle => ("Tool approval", "权限确认"),
+        AllowBadge => ("Allow once", "允许一次"),
+        DenyBadge => ("Deny", "拒绝"),
         PermissionFooter => (
-            "Arrows select · Enter confirm · Esc deny · PgUp/PgDn view arguments",
-            "方向键选择 · Enter 确认 · Esc 拒绝 · PgUp/PgDn 查看参数",
+            "←→ select   Enter confirm   Esc deny",
+            "←→ 选择   Enter 确认   Esc 拒绝",
         ),
         ViewFullArgs => (
             "  … Ctrl+O to view full arguments",

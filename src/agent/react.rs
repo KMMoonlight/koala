@@ -626,10 +626,10 @@ async fn execute_checked(
             {
                 return tools::ToolResult::err(e.to_string());
             }
-            let summary = tools::summarize_args(name, &arguments);
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = ctx.events.send(UiEvent::PermissionRequest {
-                text: format!("{name}({summary})\n{arguments}"),
+                name: name.into(),
+                arguments: args.clone(),
                 respond: tx,
             });
             match rx.await {

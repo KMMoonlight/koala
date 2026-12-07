@@ -41,7 +41,8 @@ fn extension_dialog_keeps_chat_draft_and_yields_to_permissions() {
     handle_ui_event(
         &mut app,
         UiEvent::PermissionRequest {
-            text: "permission first".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
             respond: tx,
         },
     );

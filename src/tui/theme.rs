@@ -88,14 +88,6 @@ pub fn task_status(state: crate::agent::event::TaskState) -> Style {
     }
 }
 
-/// Filled badge for the selected option in dialogs.
-pub fn selected_badge() -> Style {
-    Style::default()
-        .fg(INVERSE)
-        .bg(WARNING)
-        .add_modifier(Modifier::BOLD)
-}
-
 /// Renderers and transcript caches use the canonical dark palette. Resolve it
 /// once on the completed frame so cached Markdown, overlays and editor styles
 /// switch together without global state or rebuilding the conversation.
