@@ -648,24 +648,18 @@ mod tests {
             .unwrap();
         let mut line = String::new();
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(cfg.startup_timeout_secs),
             BufReader::new(process.stdout.take().unwrap()).read_line(&mut line),
         )
         .await
-        .unwrap()
+        .expect("MCP fixture did not report its listening port before the startup deadline")
         .unwrap();
         let cfg = ServerConfig {
             url: Some(format!("http://127.0.0.1:{}/mcp", line.trim())),
             headers: BTreeMap::from([("X-MCP-Test".into(), "header-value".into())]),
             ..Default::default()
         };
-        let extension = tokio::time::timeout(
-            Duration::from_secs(5),
-            McpExtension::connect("remote", &cfg),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let extension = McpExtension::connect("remote", &cfg).await.unwrap();
         assert_eq!(extension.tools().len(), 2);
         let response = extension
             .execute("mcp__remote__echo", &json!({"text":"over HTTP"}))

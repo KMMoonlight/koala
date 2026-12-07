@@ -2,7 +2,6 @@
 import json
 import os
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 initialized = False
 cancelled = []
@@ -52,6 +51,9 @@ def handle(request):
 
 
 if '--http' in sys.argv:
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import ThreadingTCPServer
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             assert self.headers.get('X-MCP-Test') == 'header-value'
@@ -75,7 +77,9 @@ if '--http' in sys.argv:
         def log_message(self, *_):
             pass
 
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    # The fixture uses a numeric loopback address and does not need HTTPServer's
+    # reverse DNS lookup during server_bind.
+    server = ThreadingTCPServer(('127.0.0.1', 0), Handler)
     print(server.server_address[1], flush=True)
     server.serve_forever()
 else:
