@@ -13,6 +13,7 @@ mod mouse;
 #[cfg(test)]
 mod mouse_tests;
 mod panels;
+mod permission;
 mod queue;
 #[cfg(test)]
 mod queue_tests;
@@ -31,6 +32,7 @@ use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use futures_util::StreamExt;
+use permission::PermissionPrompt;
 use ratatui::style::Style;
 #[cfg(test)]
 use ratatui::text::Line;
@@ -75,13 +77,6 @@ enum Panel {
         output: bool,
         scroll: usize,
     },
-}
-
-struct PermissionPrompt {
-    text: String,
-    respond: oneshot::Sender<bool>,
-    allow: bool,
-    scroll: u16,
 }
 
 /// UI state only; all agent operations go through SessionCommand / UiEvent.
@@ -446,14 +441,13 @@ fn handle_ui_event(app: &mut App, ev: UiEvent) {
         }
         UiEvent::Note(text) => app.push(EntryKind::Note(text)),
         UiEvent::Info(text) => app.push(EntryKind::Info(text)),
-        UiEvent::PermissionRequest { text, respond } => {
+        UiEvent::PermissionRequest {
+            name,
+            arguments,
+            respond,
+        } => {
             app.status = i18n::text(app.lang, Key::StatusAwaitingApproval).into();
-            app.permission = Some(PermissionPrompt {
-                text,
-                respond,
-                allow: false,
-                scroll: 0,
-            });
+            app.permission = Some(PermissionPrompt::new(name, arguments, respond));
         }
         UiEvent::Done => queue::completed(app),
         UiEvent::Cancelled => {
@@ -753,11 +747,11 @@ fn handle_key_inner(app: &mut App, key: KeyEvent) {
                 None
             }
             KeyCode::PageUp => {
-                prompt.scroll = prompt.scroll.saturating_sub(5);
+                prompt.scroll = prompt.scroll.saturating_sub(prompt.page_step());
                 None
             }
             KeyCode::PageDown => {
-                prompt.scroll = prompt.scroll.saturating_add(5);
+                prompt.scroll = prompt.scroll.saturating_add(prompt.page_step());
                 None
             }
             KeyCode::Enter => Some(prompt.allow),

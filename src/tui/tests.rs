@@ -52,7 +52,8 @@ fn btw_shortcut_preserves_draft_cursor_and_permission_and_never_saves_input() {
     handle_ui_event(
         &mut app,
         UiEvent::PermissionRequest {
-            text: "main permission".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
             respond,
         },
     );
@@ -617,7 +618,8 @@ fn unrelated_key_does_not_reject_permission() {
     handle_ui_event(
         &mut app,
         UiEvent::PermissionRequest {
-            text: "bash(ls)".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
             respond: tx,
         },
     );
@@ -1052,7 +1054,8 @@ fn permission_selection_requires_confirmation_and_escape_declines() {
         handle_ui_event(
             &mut app,
             UiEvent::PermissionRequest {
-                text: "bash(ls)".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
                 respond: tx,
             },
         );
@@ -1143,7 +1146,8 @@ fn modal_band_hides_transcript_fragments_and_restores_on_close() {
     handle_ui_event(
         &mut app,
         UiEvent::PermissionRequest {
-            text: "run command".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
             respond: tx,
         },
     );
@@ -1155,9 +1159,12 @@ fn modal_band_hides_transcript_fragments_and_restores_on_close() {
         .unwrap();
     let hint = lines
         .iter()
-        .position(|line| line.contains("方向键选择"))
+        .position(|line| line.contains("←→ 选择"))
         .unwrap();
-    for line in &lines[top.saturating_sub(1)..=(hint + 2)] {
+    assert_eq!(screen.matches("\"ls\"").count(), 1);
+    assert!(screen.contains("允许一次") && screen.contains("› 拒绝"));
+    assert!(!screen.contains("PgUp/PgDn"));
+    for line in &lines[top.saturating_sub(1)..=(hint + 1)] {
         assert!(
             !line.contains('Z'),
             "transcript leaks beside permission: {line}"
@@ -1171,12 +1178,16 @@ fn modal_band_hides_transcript_fragments_and_restores_on_close() {
 #[test]
 fn status_permission_and_small_terminal_render() {
     let mut app = app();
-    app.start("正在执行 bash");
+    app.start("正在执行 write");
     let (tx, _rx) = oneshot::channel();
     handle_ui_event(
         &mut app,
         UiEvent::PermissionRequest {
-            text: "bash\ncommand: cargo test\n".repeat(20),
+            name: "write".into(),
+            arguments: serde_json::json!({
+                "path": "notes.md",
+                "content": "复核参数\n".repeat(20) + "最终一行",
+            }),
             respond: tx,
         },
     );
@@ -1184,6 +1195,21 @@ fn status_permission_and_small_terminal_render() {
     assert!(screen.contains("权限确认"));
     assert!(screen.contains("等待权限确认"));
     assert!(screen.contains("Enter 确认"));
+    assert!(screen.contains("notes.md") && screen.contains("PgUp/PgDn"));
+    assert!(!screen.contains("最终一行"));
+    for _ in 0..5 {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+    }
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("最终一行") && screen.contains("› 拒绝"));
+    app.set_lang(Lang::En);
+    let narrow = render(&mut app, 20, 8);
+    assert!(narrow.contains("Allow once") && narrow.contains("› Deny"));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert!(render(&mut app, 20, 8).contains("› Allow once"));
     for (width, height) in [(20, 8), (5, 3), (1, 1)] {
         render(&mut app, width, height);
     }
@@ -1414,12 +1440,11 @@ fn mouse_wheel_scrolls_modal_without_changing_permission() {
     wheel(&mut app, MouseEventKind::ScrollDown);
     assert!(matches!(app.panel, Some(Panel::Help { scroll }) if scroll > 0));
     let (respond, mut rx) = oneshot::channel();
-    app.permission = Some(PermissionPrompt {
-        text: "long command".into(),
+    app.permission = Some(PermissionPrompt::new(
+        "bash".into(),
+        serde_json::json!({"command": "ls"}),
         respond,
-        allow: false,
-        scroll: 0,
-    });
+    ));
     wheel(&mut app, MouseEventKind::ScrollDown);
     let prompt = app.permission.as_ref().unwrap();
     assert!(prompt.scroll > 0);

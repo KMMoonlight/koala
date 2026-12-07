@@ -175,7 +175,8 @@ pub enum UiEvent {
     /// Response to an informational command (ShowTasks, ShowSkills, ...).
     Info(String),
     PermissionRequest {
-        text: String,
+        name: String,
+        arguments: serde_json::Value,
         respond: oneshot::Sender<bool>,
     },
     Done,

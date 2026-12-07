@@ -1,9 +1,9 @@
-use super::{App, logo, mouse, panels, text, theme};
+use super::{App, logo, mouse, panels, permission, text, theme};
 use crate::i18n::{self, Key};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
     if let Some(form) = &mut app.login_form {
@@ -143,13 +143,16 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     if app.panel.is_none() && app.permission.is_none() {
         app.extension_ui.draw_overlay(f, rows[1], app.lang);
     }
-    draw_permission(f, app, rows[1]);
+    if let Some(prompt) = &mut app.permission {
+        let region = if rows[1].height < 6 { area } else { rows[1] };
+        permission::draw(f, prompt, app.lang, region);
+    }
     theme::apply(f.buffer_mut(), app.theme);
 }
 
 /// Clear complete transcript rows so fragments beside a modal cannot read as
 /// part of its content or border hints. Keep a blank row above and below it.
-fn clear_modal_band(f: &mut Frame, region: Rect, dialog: Rect) {
+pub(super) fn clear_modal_band(f: &mut Frame, region: Rect, dialog: Rect) {
     let top = dialog.y.saturating_sub(1).max(region.y);
     let bottom = dialog.bottom().saturating_add(1).min(region.bottom());
     let band = Rect::new(region.x, top, region.width, bottom.saturating_sub(top));
@@ -274,7 +277,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     let border_style = if app.permission.is_some() {
-        theme::warning()
+        theme::border()
     } else if app.plan_mode {
         theme::plan()
     } else if app.busy {
@@ -438,63 +441,5 @@ fn compact_tokens(tokens: u64) -> String {
         format!("{}{suffix}", tenths / 10)
     } else {
         format!("{}.{}{suffix}", tenths / 10, tenths % 10)
-    }
-}
-
-fn draw_permission(f: &mut Frame, app: &mut App, area: Rect) {
-    if let Some(prompt) = &mut app.permission {
-        let max_h = (area.height / 2).clamp(5, 12);
-        let dialog = centered(area, 72, max_h);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(Span::styled(
-                i18n::text(app.lang, Key::PermissionTitle),
-                theme::warning(),
-            ))
-            .border_style(theme::warning());
-        clear_modal_band(f, area, dialog);
-        let inner = block.inner(dialog);
-        f.render_widget(block, dialog);
-        let parts = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner.inner(Margin {
-            horizontal: 1,
-            vertical: 0,
-        }));
-        let details = Paragraph::new(text::clean(&prompt.text)).wrap(Wrap { trim: false });
-        let bottom = details
-            .line_count(parts[0].width)
-            .saturating_sub(parts[0].height as usize)
-            .min(u16::MAX as usize) as u16;
-        prompt.scroll = prompt.scroll.min(bottom);
-        f.render_widget(details.scroll((prompt.scroll, 0)), parts[0]);
-        let options = Line::from(vec![
-            Span::raw(" "),
-            if prompt.allow {
-                Span::styled(
-                    i18n::text(app.lang, Key::AllowBadge),
-                    theme::selected_badge(),
-                )
-            } else {
-                Span::styled(i18n::text(app.lang, Key::AllowBadge), theme::muted())
-            },
-            Span::raw("  "),
-            if prompt.allow {
-                Span::styled(i18n::text(app.lang, Key::DenyBadge), theme::muted())
-            } else {
-                Span::styled(
-                    i18n::text(app.lang, Key::DenyBadge),
-                    theme::selected_badge(),
-                )
-            },
-        ]);
-        f.render_widget(Paragraph::new(options), parts[1]);
-        f.render_widget(
-            Paragraph::new(i18n::text(app.lang, Key::PermissionFooter)).style(theme::key_hint()),
-            parts[2],
-        );
     }
 }
