@@ -484,13 +484,19 @@ async fn model_catalog_overrides_manual_fallback_and_switches_with_model() {
         context_window: std::num::NonZeroU64::new(64_000),
         ..Default::default()
     }];
+    // An installed models.dev cache can be newer than the bundled snapshot.
+    let published = koala::model_catalog::catalog()
+        .await
+        .context_window_for_provider(&cfg.llm.provider, &cfg.llm.base_url, &cfg.llm.model)
+        .expect("DeepSeek model is present in the catalog");
+    assert_ne!(Some(published), cfg.llm.context_window.map(|n| n.get()));
     let mut agent = Agent::new(&cfg).await.unwrap();
     assert!(matches!(
         agent.model_settings(),
         event::UiEvent::ModelSettings {
-            context_window: Some(1_000_000),
+            context_window: Some(window),
             ..
-        }
+        } if window == published
     ));
     agent.select_model("private-deployment").unwrap();
     assert!(matches!(
@@ -504,9 +510,9 @@ async fn model_catalog_overrides_manual_fallback_and_switches_with_model() {
     assert!(matches!(
         agent.model_settings(),
         event::UiEvent::ModelSettings {
-            context_window: Some(1_000_000),
+            context_window: Some(window),
             ..
-        }
+        } if window == published
     ));
 }
 

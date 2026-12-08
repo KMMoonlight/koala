@@ -64,6 +64,8 @@ pub enum LlmError {
     UnexpectedEof,
     #[error("response contained no choices")]
     EmptyResponse,
+    #[error("{0}")]
+    ModelList(&'static str),
 }
 
 impl From<genai::Error> for LlmError {
@@ -552,6 +554,18 @@ struct Connection {
     headers: Vec<(String, String)>,
 }
 
+impl Connection {
+    fn authenticate(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+        for (key, value) in &self.headers {
+            request = request.header(key, value);
+        }
+        request
+    }
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
@@ -644,7 +658,31 @@ impl LlmClient {
 
     pub async fn list_model_names(&self) -> Result<Vec<String>, LlmError> {
         let connection = self.connection.read().unwrap().clone();
-        provider::list_model_names(&connection).await
+        let mut names = if connection.provider != "openai_compatible" {
+            provider::list_model_names(&connection).await?
+        } else {
+            #[derive(Deserialize)]
+            struct ModelList {
+                data: Vec<serde_json::Value>,
+            }
+            let url = format!("{}/models", connection.base_url.trim_end_matches('/'));
+            let response = connection.authenticate(self.http.get(url)).send().await?;
+            let list: ModelList = response.error_for_status()?.json().await?;
+            list.data
+                .into_iter()
+                .filter_map(|item| item.get("id")?.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|id| {
+            !id.is_empty()
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+                && seen.insert(id.clone())
+        });
+        if names.is_empty() {
+            return Err(LlmError::ModelList("provider returned no usable model IDs"));
+        }
+        Ok(names)
     }
 
     pub fn set_context_window(&self, window: Option<u64>) {
@@ -737,16 +775,10 @@ impl LlmClient {
                 include_usage: true,
             }),
         };
-        let mut req = self
-            .http
-            .post(format!(
-                "{}/chat/completions",
-                connection.base_url.trim_end_matches('/')
-            ))
-            .bearer_auth(&connection.api_key);
-        for (key, value) in &connection.headers {
-            req = req.header(key, value);
-        }
+        let req = connection.authenticate(self.http.post(format!(
+            "{}/chat/completions",
+            connection.base_url.trim_end_matches('/')
+        )));
         let resp = req.json(&request).send().await?;
         let status = resp.status();
         if !status.is_success() {

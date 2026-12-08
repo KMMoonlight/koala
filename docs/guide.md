@@ -4,11 +4,13 @@
 
 主配置统一读取用户主目录下的 `~/.koala/config.toml`，与安装位置和启动目录无关。
 首次运行 `koala`（或 `koala chat`）时自动创建此文件，无需手动复制模板；安装命令本身不写入配置。
-如果模型连接尚未配置，Koala 会先展示设置表单，填写 `provider`、`base_url`、`api_key` 和 `model`。
+如果模型连接尚未配置，Koala 会先展示设置表单，填写 `provider`、`base_url` 和 `api_key`，模型栏可留空。
 对原生 provider（如 `anthropic`、`gemini`、`openai`、`deepseek`、`open_router`），`base_url` 可留空以使用默认地址；旧配置继续使用 `openai_compatible`。
-API Key 隐藏显示，免密服务可留空。Tab 或上下方向键切换字段。在 provider 栏按 F2 浏览全部预设，用上下方向键选择，Enter 确认，Esc 返回。也可用左右方向键逐项切换或直接输入名称。OpenAI Chat Completions 对应 `openai`，OpenAI Responses 对应 `openai_resp`。在表单中按 Enter 进入下一项并在最后一项保存，
-Ctrl-S 可直接保存，Esc / Ctrl-C 退出，下次启动继续配置。保存后直接进入对话，无需重启。
-表单校验 URL 格式和必填模型名，不发送联网验证请求。保存失败时留在表单内，可重试或退出。
+API Key 隐藏显示，免密服务可留空。Tab 或上下方向键切换字段。在 provider 栏按 F2 浏览全部预设，用上下方向键选择，Enter 确认，Esc 返回。也可用左右方向键逐项切换或直接输入名称。OpenAI Chat Completions 对应 `openai`，OpenAI Responses 对应 `openai_resp`。在表单中按 Enter 进入下一项，Esc 或 Ctrl-C 退出。
+
+在模型栏按 Enter（或在任意字段按 Ctrl-S）获取服务商的模型列表。用 ↑↓ 选择模型，按 Enter 保存并开始对话。OpenAI 兼容服务请求 `<base_url>/models`，原生服务使用各自的模型接口。
+
+也可以预先填写备用模型，每行一个 ID。按 F2 新增一行，或直接粘贴多行。接口报错、超时或返回空列表时，Koala 使用手填列表，默认选第一行。如果模型栏留空且获取失败，表单会保留已填内容，供补填或重试。只从在线列表选择模型时，该选择也会保存为离线备用模型。
 
 已有配置文件不会被初始化覆盖；设置表单保存时保留其他配置项的值，但会重新格式化 TOML（不保留注释）。
 Unix 下新建及保存的主配置仅当前用户可读写（`0600`）。完整高级配置示例见 `config.example.toml`。
@@ -42,7 +44,7 @@ model = "your-model-name"
 
 `openai_compatible` 沿用 `/chat/completions`；指定原生 provider 时由 `genai` 适配其协议。一次只有一个活动 provider，模型共享其凭据和地址。端点要求额外请求头时，可在 `[llm.headers]` 中声明。
 
-也可以在对话中输入 `/login` 打开配置表单。保存后立即切换当前 provider 和模型，API Key 存入 `~/.koala/config.toml`（Unix 权限 `0600`）。切换 provider 会移除旧 provider 的模型及请求元数据。环境变量覆盖连接时需先取消覆盖，再使用 `/login`。
+也可以在对话中输入 `/login` 打开配置表单。保存后立即应用当前 provider 和模型列表，并启用所选模型，API Key 存入 `~/.koala/config.toml`（Unix 权限 `0600`）。切换 provider 会移除旧 provider 的模型及请求元数据。环境变量覆盖连接时需先取消覆盖，再使用 `/login`。
 
 以下环境变量覆盖文件配置：
 
@@ -150,7 +152,7 @@ koala memory forget reply-language --scope global
 | `/plan` | 开关 plan mode |
 | `/compact` | 手动压缩上下文 |
 | `/model` | 打开模型列表，↑↓ 选择、Enter 确认、Esc 取消；也支持 `/model 模型名` |
-| `/login` | 配置当前 provider、API Key、地址和启动模型 |
+| `/login` | 配置当前 provider、API Key、地址和可切换的模型列表 |
 | `/permissions` | 选择四级权限；也支持 `/permissions normal`、`/permissions ask_when_need`、`/permissions auto_edit`、`/permissions never_ask` |
 | `/effort` | 打开思考档位列表，↑↓ 选择、Enter 确认、Esc 取消；也支持 `/effort high` |
 | `/tasks` | 查看后台任务 |
@@ -266,7 +268,7 @@ context_window = 128000
 `/effort` 在前台空闲时可用，切换对后续模型请求生效（包括共享客户端的
 子任务及压缩请求），不会修改已发出的请求。选择只保留在本次进程中，`/new` 不重置，重启后恢复配置。
 
-原生 provider 启动和 `/login` 后会尝试从 provider 在线读取模型列表；无法读取时仍可用 `/model 模型ID` 手动指定新模型。`openai_compatible` 保留原有静态配置方式。也可使用 `[[llm.models]]` 添加可选模型，所有模型共用 `[llm]` 的端点、密钥及请求头：
+交互启动和打开 `/model` 时会向当前服务商获取模型列表。读取失败时使用 `llm.model` 和 `[[llm.models]]` 中的备用模型。所有模型共用当前连接，匹配的模型 ID 会沿用各自的能力配置。
 
 ```toml
 [[llm.models]]
@@ -276,11 +278,11 @@ reasoning_effort = "high"
 context_window = 128000
 ```
 
-`llm.model` 指定启动模型，自动出现在列表中；如果列表中有同名项，该项的能力配置优先，
+在线列表优先选中上次在设置表单确认的模型（`llm.preferred_model`）或 `llm.model`，都不可用时选中接口返回的第一项。设置 `KOALA_MODEL` 可直接指定交互启动模型。如果 `[[llm.models]]` 中有与 `llm.model` 同名的项，该项的能力配置优先，
 否则使用原 `[llm]` 中的能力配置。各模型未配置的能力保持隐藏，不继承其他模型的值。
 `/model` 在前台空闲时切换，保留历史和 Todo，更新底栏及 `/effort` 列表，并应用目标模型的
 初始思考档位。切换影响共享客户端的后续请求（含后台子任务），不修改已发出的请求。
-选择在当前进程内有效，`/new` 保留选择，重启恢复 `llm.model`。
+选择在当前进程内有效，`/new` 保留选择，重启时重新按配置选择。
 
 ## 快捷键与输入
 

@@ -230,7 +230,8 @@ fn panel_key(app: &mut App, key: KeyEvent) -> bool {
             }
             _ => {}
         },
-        Panel::Model { selected } => match key.code {
+        Panel::Model { loading: true, .. } => {}
+        Panel::Model { selected, .. } => match key.code {
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(app.models.len().saturating_sub(1)),
             KeyCode::Enter => {

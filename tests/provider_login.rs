@@ -44,6 +44,38 @@ async fn serve_once(response: &'static str) -> (String, tokio::task::JoinHandle<
 }
 
 #[tokio::test]
+async fn compatible_discovery_uses_connection_headers_and_returns_distinct_usable_ids() {
+    let (url, server) = serve_once(r#"{"data":[{"id":"remote-b"},{"id":"invalid id"},{"id":"remote-a"},{"id":"remote-b"},{}]}"#).await;
+    let headers = HashMap::from([("X-Route".into(), "team-a".into())]);
+    let client =
+        LlmClient::with_provider("openai_compatible", &url, "example-key", "", &headers).unwrap();
+    assert_eq!(
+        client.list_model_names().await.unwrap(),
+        ["remote-b", "remote-a"]
+    );
+    let request = server.await.unwrap().to_ascii_lowercase();
+    assert!(request.starts_with("get /v1/models http/1.1"));
+    assert!(request.contains("authorization: bearer example-key"));
+    assert!(request.contains("x-route: team-a"));
+}
+
+#[tokio::test]
+async fn compatible_discovery_reports_unusable_lists_and_supports_keyless_endpoints() {
+    for response in [r#"{"data":[]}"#, r#"{"data":[{"id":"bad id"}]}"#, "invalid"] {
+        let (url, server) = serve_once(response).await;
+        let client = LlmClient::new(url, "", "manual", &HashMap::new());
+        assert!(client.list_model_names().await.is_err());
+        assert!(
+            !server
+                .await
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization:")
+        );
+    }
+}
+
+#[tokio::test]
 async fn anthropic_login_uses_native_messages_api_with_the_saved_key() {
     let response = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-new","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#;
     let (url, server) = serve_once(response).await;

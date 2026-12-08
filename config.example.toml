@@ -10,7 +10,7 @@
 provider = "openai_compatible"              # 原生服务可填 anthropic、gemini、openai、deepseek 等；原生服务的 base_url 可留空
 base_url = "https://api.openai.com/v1"     # OpenAI 兼容端点；使用原生 provider 时删除本行或置空
 api_key = "sk-xxx"                          # provider 的 key，或用环境变量 KOALA_API_KEY 覆盖
-model = "gpt-4o-mini"                       # 模型名
+model = "gpt-4o-mini"                       # 首选手填模型，获取模型列表失败时使用
 
 # 推理档位按服务商实际能力填写；上下文容量自动识别，手填仅作兜底。
 # reasoning_efforts = ["low", "medium", "high"] # 可选档位及弹窗顺序
@@ -21,7 +21,7 @@ model = "gpt-4o-mini"                       # 模型名
 # [llm.headers]
 # x-opencode-session = "koala"
 
-# /model 中的额外模型，共用上面的 base_url、api_key 和 headers。
+# 可选的备用模型，共用上面的 base_url、api_key 和 headers。
 # 若列表包含 llm.model 的同名项，以该项的能力配置为准。
 # [[llm.models]]
 # model = "your-other-model"

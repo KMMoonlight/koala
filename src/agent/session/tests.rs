@@ -821,6 +821,35 @@ async fn effort_selection_updates_requests_and_rejects_unsupported_values() {
 }
 
 #[tokio::test]
+async fn configured_remote_and_fallback_choices_reach_chat_requests() {
+    use crate::test_support::{MockLlm, stream};
+    let mut mock = MockLlm::start(vec![stream(serde_json::json!({"content":"ok"})); 2]).await;
+    let root = std::env::temp_dir().join(format!("koala-discovery-{}", uuid::Uuid::new_v4()));
+    let mut cfg = Config::default();
+    cfg.llm.model = "manual".into();
+    cfg.llm.base_url = mock.url.clone();
+    cfg.llm.preferred_model = Some("online-b".into());
+    cfg.agent.memory_file = root.join("memory.md");
+    cfg.agent.session_dir = root.join("sessions");
+    let remote = vec!["online-a".into(), "online-b".into()];
+    let agent = Agent::new_with_models(&cfg, Some(&remote)).await.unwrap();
+    assert!(
+        matches!(agent.model_settings(), UiEvent::ModelSettings {model, models, ..} if model == "online-b" && models == remote)
+    );
+    let (session, mut events) = spawn(agent);
+    session.send(SessionCommand::Submit("online".into()));
+    receive_until(&mut events, |e| matches!(e, UiEvent::Done)).await;
+    assert_eq!(mock.request().await["model"], "online-b");
+    session.send(SessionCommand::ConfigureLlm(cfg.llm, None));
+    receive_until(&mut events, |e| matches!(e, UiEvent::ModelSettings {model, models, ..} if model == "manual" && models == &["manual"])).await;
+    session.send(SessionCommand::Submit("fallback".into()));
+    receive_until(&mut events, |e| matches!(e, UiEvent::Done)).await;
+    assert_eq!(mock.request().await["model"], "manual");
+    session.send(SessionCommand::Shutdown);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn model_switch_updates_requests_capabilities_and_preserves_history() {
     use crate::config::ModelConfig;
     use crate::test_support::{MockLlm, stream};

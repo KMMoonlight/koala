@@ -1,11 +1,14 @@
+use crate::config::LlmConfig;
 use crate::{config::Config, i18n::Lang, llm::PROVIDER_PRESETS};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use futures_util::future::BoxFuture;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, List, ListState, Paragraph, Wrap},
 };
+use std::path::Path;
 use tui_textarea::TextArea;
 
 #[derive(Debug, PartialEq)]
@@ -20,30 +23,41 @@ pub(super) struct Form {
     locked: [bool; 4],
     selected: usize,
     preset_selection: Option<usize>,
+    connection: LlmConfig,
+    pending: Option<BoxFuture<'static, Option<Vec<String>>>>,
+    picker: Option<(Vec<String>, usize)>,
     lang: Lang,
     error: Option<String>,
 }
 impl Form {
     pub(super) fn new(cfg: &Config, locked: [bool; 4]) -> Self {
-        let mut fields = [
-            &cfg.llm.provider,
-            &cfg.llm.base_url,
-            &cfg.llm.api_key,
-            &cfg.llm.model,
-        ]
-        .map(|s| TextArea::new(vec![s.clone()]));
+        let mut models = vec![cfg.llm.model.as_str()];
+        if !locked[3] {
+            models.extend(
+                cfg.llm
+                    .models
+                    .iter()
+                    .map(|m| m.model.as_str())
+                    .filter(|id| *id != cfg.llm.model),
+            );
+        }
+        let initial = [
+            cfg.llm.provider.clone(),
+            cfg.llm.base_url.clone(),
+            cfg.llm.api_key.clone(),
+            models.join("\n"),
+        ];
+        let mut fields = initial.each_ref().map(|s| TextArea::from(s.split('\n')));
         fields[2].set_mask_char('*');
         Self {
             fields,
-            initial: [
-                cfg.llm.provider.clone(),
-                cfg.llm.base_url.clone(),
-                cfg.llm.api_key.clone(),
-                cfg.llm.model.clone(),
-            ],
+            initial,
             locked,
             selected: 0,
             preset_selection: None,
+            connection: cfg.llm.clone(),
+            pending: None,
+            picker: None,
             lang: cfg.lang,
             error: None,
         }
@@ -62,10 +76,10 @@ impl Form {
                 "Enter a valid http:// or https:// base_url.",
                 "请输入有效的 http:// 或 https:// base_url。",
             ))
-        } else if !crate::setup::valid_model(&values[3]) {
+        } else if self.locked[3] && !crate::setup::valid_model(&values[3]) {
             Some(self.text(
-                "Enter a model name without whitespace.",
-                "请输入不含空白字符的模型名称。",
+                "Enter one unique model ID per line. IDs cannot contain whitespace.",
+                "请每行填写一个模型 ID，名称不能重复或含有空格。",
             ))
         } else if values[2] == "sk-xxx" {
             Some(self.text(
@@ -76,16 +90,122 @@ impl Form {
             None
         };
         self.error = error.map(str::to_owned);
-        if self.error.is_some() {
-            Action::Continue
-        } else {
-            Action::Save
+        if self.error.is_none() {
+            if self.locked[3] {
+                return Action::Save;
+            }
+            let [provider, base_url, api_key, _] = values;
+            let mut connection = self.connection.clone();
+            if provider != connection.provider || base_url != connection.base_url {
+                connection.headers.clear();
+            }
+            connection.provider = provider;
+            connection.base_url = base_url;
+            connection.api_key = api_key;
+            self.pending = Some(Box::pin(
+                async move { connection.discover_models().await.ok() },
+            ));
+        }
+        Action::Continue
+    }
+    pub(super) async fn next_discovery(form: Option<&mut Self>) -> Option<Vec<String>> {
+        match form.and_then(|form| form.pending.as_mut()) {
+            Some(request) => request.await,
+            None => std::future::pending().await,
         }
     }
+
+    pub(super) fn finish_discovery(&mut self, names: Option<Vec<String>>) -> Action {
+        self.pending = None;
+        let [provider, url, _, manual] = self.values();
+        if let Some(names) = names.filter(|names| !names.is_empty()) {
+            let preferred = self.connection.preferred_model.as_deref().filter(|_| {
+                provider == self.connection.provider && url == self.connection.base_url
+            });
+            let selected = preferred
+                .and_then(|id| names.iter().position(|m| m == id))
+                .or_else(|| {
+                    manual
+                        .lines()
+                        .next()
+                        .and_then(|id| names.iter().position(|m| m == id))
+                })
+                .unwrap_or(0);
+            if !manual.is_empty() && crate::setup::model_ids(&manual).is_none() {
+                self.error = Some(
+                    self.text(
+                        "Invalid fallback list · selected model will also be the fallback",
+                        "手填列表格式有误，所选模型也将作为备用模型",
+                    )
+                    .into(),
+                );
+            }
+            self.picker = Some((names, selected));
+            Action::Continue
+        } else if crate::setup::model_ids(&manual).is_some() {
+            Action::Save
+        } else {
+            self.selected = 3;
+            self.error = Some(
+                self.text(
+                    "Could not fetch models. Enter one unique model ID per line (no spaces) or retry.",
+                    "未能获取模型列表。请每行填写一个不含空格、不重复的备用模型 ID，或按 Enter 重试。",
+                )
+                .into(),
+            );
+            Action::Continue
+        }
+    }
+
+    pub(super) fn save(&self, path: &Path) -> anyhow::Result<LlmConfig> {
+        let mut values = self.values();
+        if self.picker.is_some() && crate::setup::model_ids(&values[3]).is_none() {
+            values[3].clear();
+        }
+        let updates = std::array::from_fn(|i| (!self.locked[i]).then_some(values[i].as_str()));
+        let preferred = self
+            .picker
+            .as_ref()
+            .map(|(names, index)| names[*index].as_str());
+        crate::setup::save_login_fields(path, updates, preferred)
+    }
+
+    pub(super) fn take_models(&mut self) -> Option<Vec<String>> {
+        self.picker.take().map(|(names, _)| names)
+    }
+
+    pub(super) fn save_failed(&mut self) {
+        self.picker = None;
+        // Avoid showing TOML excerpts, which may contain credentials.
+        self.error =
+            Some(crate::i18n::text(self.lang, crate::i18n::Key::NoteLoginSaveFailed).to_owned());
+    }
+
     pub(super) fn values(&self) -> [String; 4] {
-        std::array::from_fn(|i| self.fields[i].lines()[0].trim().to_owned())
+        std::array::from_fn(|i| self.fields[i].lines().join("\n").trim().to_owned())
     }
     pub(super) fn handle(&mut self, event: Event) -> Action {
+        if self.pending.is_some() || self.picker.is_some() {
+            if let Event::Key(key) = event
+                && key.kind != KeyEventKind::Release
+            {
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    return Action::Cancel;
+                }
+                if key.code == KeyCode::Esc {
+                    self.pending = None;
+                    self.picker = None;
+                } else if let Some((names, index)) = &mut self.picker {
+                    match key.code {
+                        KeyCode::Up => *index = index.saturating_sub(1),
+                        KeyCode::Down => *index = (*index + 1).min(names.len() - 1),
+                        KeyCode::Enter => return Action::Save,
+                        _ => {}
+                    }
+                }
+            }
+            return Action::Continue;
+        }
         let previous_provider = self.fields[0].lines()[0].clone();
         let action = match self.preset_selection {
             Some(index) => self.handle_preset(index, event),
@@ -135,41 +255,70 @@ impl Form {
     }
     fn handle_fields(&mut self, event: Event) -> Action {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                match key.code {
-                    KeyCode::Esc => return Action::Cancel,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Action::Cancel;
-                    }
-                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return self.submit();
-                    }
-                    KeyCode::Tab | KeyCode::Down => self.selected = (self.selected + 1) % 4,
-                    KeyCode::BackTab | KeyCode::Up => self.selected = (self.selected + 3) % 4,
-                    KeyCode::Enter if self.selected == 3 => return self.submit(),
-                    KeyCode::Enter => self.selected += 1,
-                    KeyCode::F(2) if self.selected == 0 && !self.locked[0] => {
-                        self.preset_selection = Some(self.preset_index().unwrap_or(0));
-                    }
-                    KeyCode::Left | KeyCode::Right if self.selected == 0 && !self.locked[0] => {
-                        let next =
-                            Self::adjacent_preset(self.preset_index(), key.code == KeyCode::Right);
-                        self.fields[0] = TextArea::new(vec![PROVIDER_PRESETS[next].into()]);
-                    }
-                    // Keep all fields single-line; clipboard paste is handled below.
-                    KeyCode::Char(_)
-                        if key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
-                    _ if !self.locked[self.selected] => {
-                        self.fields[self.selected].input(key);
-                    }
-                    _ => {}
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Esc => return Action::Cancel,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Action::Cancel;
                 }
-            }
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return self.submit();
+                }
+                KeyCode::F(2) if self.selected == 3 && !self.locked[3] => {
+                    self.fields[3].move_cursor(tui_textarea::CursorMove::End);
+                    self.fields[3].insert_newline();
+                }
+                KeyCode::Enter
+                    if self.selected == 3
+                        && !self.locked[3]
+                        && key.modifiers.contains(KeyModifiers::SHIFT) =>
+                {
+                    self.fields[3].insert_newline();
+                }
+                KeyCode::Char('j')
+                    if self.selected == 3
+                        && !self.locked[3]
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.fields[3].insert_newline();
+                }
+                KeyCode::Up if self.selected == 3 && self.fields[3].cursor().0 > 0 => {
+                    self.fields[3].move_cursor(tui_textarea::CursorMove::Up);
+                }
+                KeyCode::Down
+                    if self.selected == 3
+                        && self.fields[3].cursor().0 + 1 < self.fields[3].lines().len() =>
+                {
+                    self.fields[3].move_cursor(tui_textarea::CursorMove::Down);
+                }
+                KeyCode::Tab | KeyCode::Down => self.selected = (self.selected + 1) % 4,
+                KeyCode::BackTab | KeyCode::Up => self.selected = (self.selected + 3) % 4,
+                KeyCode::Enter if self.selected == 3 => return self.submit(),
+                KeyCode::Enter => self.selected += 1,
+                KeyCode::F(2) if self.selected == 0 && !self.locked[0] => {
+                    self.preset_selection = Some(self.preset_index().unwrap_or(0));
+                }
+                KeyCode::Left | KeyCode::Right if self.selected == 0 && !self.locked[0] => {
+                    let next =
+                        Self::adjacent_preset(self.preset_index(), key.code == KeyCode::Right);
+                    self.fields[0] = TextArea::new(vec![PROVIDER_PRESETS[next].into()]);
+                }
+                KeyCode::Char(_)
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
+                _ if !self.locked[self.selected] => {
+                    self.fields[self.selected].input(key);
+                }
+                _ => {}
+            },
             Event::Paste(text) if !self.locked[self.selected] => {
-                let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                self.fields[self.selected].insert_str(text);
+                if self.selected == 3 {
+                    let lines = super::text::clean_paste(&text);
+                    self.fields[3].insert_str(lines.trim_end_matches('\n'));
+                } else {
+                    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                    self.fields[self.selected].insert_str(text);
+                }
             }
             _ => {}
         }
@@ -179,7 +328,7 @@ impl Form {
         // Credentials and model IDs belong to the previous provider. Avoid
         // silently sending its key to the newly chosen provider.
         for index in 1..4 {
-            if !self.locked[index] && self.fields[index].lines()[0] == self.initial[index] {
+            if !self.locked[index] && self.fields[index].lines().join("\n") == self.initial[index] {
                 let replacement = if index == 1 && self.fields[0].lines()[0] == "openai_compatible"
                 {
                     "https://api.openai.com/v1"
@@ -194,19 +343,31 @@ impl Form {
         }
     }
     pub(super) fn draw(&mut self, frame: &mut Frame) {
-        if let Some(index) = self.preset_selection {
-            let block = Block::bordered()
-                .title(format!(
-                    "{} ({}/{})",
+        let list = if let Some((models, index)) = &self.picker {
+            Some((
+                models.iter().map(String::as_str).collect::<Vec<_>>(),
+                *index,
+                self.error
+                    .as_deref()
+                    .unwrap_or(self.text("Choose a model", "选择模型")),
+            ))
+        } else {
+            self.preset_selection.map(|index| {
+                (
+                    PROVIDER_PRESETS.to_vec(),
+                    index,
                     self.text("Provider presets", "服务商预设"),
-                    index + 1,
-                    PROVIDER_PRESETS.len()
-                ))
+                )
+            })
+        };
+        if let Some((items, index, title)) = list {
+            let block = Block::bordered()
+                .title(format!("{} ({}/{})", title, index + 1, items.len()))
                 .title_bottom(self.text(
                     "↑↓ select · Enter confirm · Esc back",
                     "↑↓ 选择 · Enter 确认 · Esc 返回",
                 ));
-            let list = List::new(PROVIDER_PRESETS.iter().copied())
+            let list = List::new(items)
                 .block(block)
                 .highlight_symbol("› ")
                 .highlight_style(
@@ -222,11 +383,11 @@ impl Form {
             return;
         }
         let areas = Layout::vertical([
-            Constraint::Length(5),
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
+            Constraint::Length(frame.area().height.saturating_sub(17).clamp(3, 8)),
             Constraint::Min(2),
         ])
         .margin(1)
@@ -241,6 +402,12 @@ impl Form {
         {
             let title = if self.locked[i] {
                 format!("{label} (KOALA_{} · env)", label.to_uppercase())
+            } else if i == 3 {
+                self.text(
+                    "Fallback models (optional) · one ID per line",
+                    "备用模型（可留空）· 每行一个 ID",
+                )
+                .into()
             } else {
                 (*label).into()
             };
@@ -263,8 +430,20 @@ impl Form {
             });
             frame.render_widget(&self.fields[i], areas[i + 1]);
         }
-        let help = self.text("Tab / ↑↓: select · ←→: provider · Enter: next/save · Ctrl-S: save · Esc: exit\nFields marked env are controlled by environment variables.",
-            "Tab / ↑↓ 切换 · ←→ 选择服务商 · Enter 下一项/保存 · Ctrl-S 保存 · Esc 退出\n标记 env 的字段由环境变量控制。" );
+        let help = if self.pending.is_some() {
+            self.text(
+                "Fetching provider models… · Esc back",
+                "正在获取服务商模型列表… · Esc 返回",
+            )
+        } else if self.selected == 3 && !self.locked[3] {
+            self.text(
+                "F2 add row · ↑↓ move · Enter fetch models · Tab next field · Esc cancel",
+                "F2 新增一行 · ↑↓ 移动 · Enter 获取模型 · Tab 切换字段 · Esc 取消",
+            )
+        } else {
+            self.text("Tab / ↑↓: select · ←→: provider · Enter: next/fetch · Ctrl-S: fetch models · Esc: exit\nFields marked env are controlled by environment variables.",
+                "Tab / ↑↓ 切换 · ←→ 选择服务商 · Enter 下一项/获取模型 · Ctrl-S 获取模型 · Esc 退出\n标记 env 的字段由环境变量控制。")
+        };
         let message = match &self.error {
             Some(e) => format!("{help}\n{e}"),
             None => help.to_owned(),
@@ -274,7 +453,12 @@ impl Form {
 }
 
 /// Run before constructing the agent, so no provider or MCP starts before setup.
-pub(super) async fn run(cfg: &Config) -> anyhow::Result<bool> {
+pub(super) enum SetupResult {
+    Saved(Option<Vec<String>>),
+    Cancelled,
+}
+
+pub(super) async fn run(cfg: &Config) -> anyhow::Result<SetupResult> {
     use futures_util::StreamExt;
     use std::io::IsTerminal;
     anyhow::ensure!(
@@ -296,25 +480,24 @@ pub(super) async fn run(cfg: &Config) -> anyhow::Result<bool> {
         let mut events = crossterm::event::EventStream::new();
         loop {
             terminal.draw(|frame| form.draw(frame))?;
-            let Some(event) = events.next().await else { return Ok(false); };
-            match form.handle(event?) {
-                Action::Cancel => return Ok(false),
-                Action::Continue => {},
-                Action::Save => {
-                    let values = form.values();
-                    let updates = std::array::from_fn(|i| if locked[i] { None } else { Some(values[i].as_str()) });
-                    match crate::setup::save_login_fields(&path, updates) {
-                        Ok(()) => return Ok(true),
-                        // Never render parser errors: their source excerpts may contain secrets.
-                        Err(_) => form.error = Some(form.text(
-                            "Could not save configuration. Check file permissions and TOML syntax, then retry.",
-                            "无法保存配置，请检查文件权限及 TOML 格式后重试。",
-                        ).into()),
-                    }
-                }
+            let action = tokio::select! {
+                event = events.next() => match event {
+                    Some(event) => form.handle(event?),
+                    None => return Ok(SetupResult::Cancelled),
+                },
+                names = Form::next_discovery(Some(&mut form)) => form.finish_discovery(names),
+            };
+            match action {
+                Action::Cancel => return Ok(SetupResult::Cancelled),
+                Action::Continue => {}
+                Action::Save => match form.save(&path) {
+                    Ok(_) => return Ok(SetupResult::Saved(form.take_models())),
+                    Err(_) => form.save_failed(),
+                },
             }
         }
-    }.await;
+    }
+    .await;
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     ratatui::restore();
     result
@@ -336,7 +519,9 @@ mod tests {
         form.handle(key(KeyCode::Tab));
         form.handle(key(KeyCode::Tab));
         form.handle(Event::Paste("local-model\r\n".into()));
-        assert_eq!(form.handle(key(KeyCode::Enter)), Action::Save);
+        assert_eq!(form.handle(key(KeyCode::Enter)), Action::Continue);
+        assert!(form.pending.is_some());
+        assert_eq!(form.finish_discovery(None), Action::Save);
         assert_eq!(form.fields[3].lines(), &["local-model"]);
         assert_eq!(form.handle(key(KeyCode::Esc)), Action::Cancel);
     }
@@ -362,7 +547,124 @@ mod tests {
         cfg.llm.model = "my model".into();
         let mut form = Form::new(&cfg, [false; 4]);
         assert_eq!(form.submit(), Action::Continue);
+        assert!(form.pending.is_some());
+        assert_eq!(form.finish_discovery(None), Action::Continue);
         assert!(form.error.is_some());
+    }
+
+    #[test]
+    fn model_field_accepts_multiple_rows_and_shows_the_default_first() {
+        let cfg: Config = toml::from_str("[llm]\nmodel='primary'\n[[llm.models]]\nmodel='other'\n[[llm.models]]\nmodel='primary'\n").unwrap();
+        let mut form = Form::new(&cfg, [false; 4]);
+        for _ in 0..3 {
+            form.handle(key(KeyCode::Tab));
+        }
+        assert_eq!(form.fields[3].lines(), ["primary", "other"]);
+        form.handle(key(KeyCode::Down));
+        form.handle(key(KeyCode::F(2)));
+        form.handle(Event::Paste("third\r\nfourth\r\n".into()));
+        assert_eq!(form.handle(key(KeyCode::Enter)), Action::Continue);
+        assert!(form.pending.is_some());
+        assert_eq!(form.finish_discovery(None), Action::Save);
+        assert_eq!(form.values()[3], "primary\nother\nthird\nfourth");
+        form.handle(key(KeyCode::F(2)));
+        form.handle(Event::Paste("primary".into()));
+        assert_eq!(form.handle(key(KeyCode::Enter)), Action::Continue);
+        assert_eq!(
+            Form::new(&cfg, [false, false, false, true]).values()[3],
+            "primary"
+        );
+    }
+
+    #[test]
+    fn discovered_selection_and_manual_fallback_survive_reopening() {
+        for (manual, fallback) in [
+            ("backup\nsecond", "backup"),
+            ("", "online-b"),
+            ("bad id", "online-b"),
+        ] {
+            let cfg = Config::default();
+            let path =
+                std::env::temp_dir().join(format!("koala-picker-{}.toml", uuid::Uuid::new_v4()));
+            crate::setup::ensure_config(&path).unwrap();
+            let mut form = Form::new(&cfg, [false; 4]);
+            form.selected = 3;
+            form.handle(Event::Paste(manual.into()));
+            form.submit();
+            assert!(form.pending.is_some());
+            let remote = vec!["online-a".into(), "online-b".into()];
+            assert_eq!(
+                form.finish_discovery(Some(remote.clone())),
+                Action::Continue
+            );
+            form.handle(key(KeyCode::Down));
+            assert_eq!(form.handle(key(KeyCode::Enter)), Action::Save);
+            let saved = form.save(&path).unwrap();
+            assert_eq!(saved.model, fallback);
+            let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let mut reopened = Form::new(&cfg, [false; 4]);
+            reopened.finish_discovery(Some(remote.clone()));
+            assert_eq!(reopened.picker, Some((remote, 1)));
+            assert_eq!(reopened.handle(key(KeyCode::Esc)), Action::Continue);
+            assert_eq!(reopened.finish_discovery(None), Action::Save);
+            assert_eq!(
+                reopened.values()[3],
+                if manual.starts_with("backup") {
+                    manual
+                } else {
+                    fallback
+                }
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_manual_input_allows_discovery_cancel_and_retry() {
+        let mut form = Form::new(&Config::default(), [false; 4]);
+        form.submit();
+        assert!(form.pending.is_some());
+        form.handle(key(KeyCode::Esc));
+        assert!(form.pending.is_none());
+        form.submit();
+        assert_eq!(form.finish_discovery(None), Action::Continue);
+        assert!(form.error.is_some());
+        assert_eq!(form.selected, 3);
+        form.handle(Event::Paste("fallback".into()));
+        form.submit();
+        assert_eq!(form.finish_discovery(None), Action::Save);
+    }
+
+    #[tokio::test]
+    async fn provider_error_and_timeout_apply_manual_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for respond in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = Config::default();
+            cfg.llm.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            cfg.llm.model = "manual".into();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                if respond {
+                    socket
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    // Wait for the timed-out discovery future to close its connection.
+                    assert_eq!(socket.read(&mut request).await.unwrap(), 0);
+                }
+            });
+            let mut form = Form::new(&cfg, [false; 4]);
+            form.submit();
+            let names = Form::next_discovery(Some(&mut form)).await;
+            assert!(names.is_none());
+            assert_eq!(form.finish_discovery(names), Action::Save);
+            assert_eq!(form.values()[3], "manual");
+            server.await.unwrap();
+        }
     }
 
     #[test]

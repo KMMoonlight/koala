@@ -373,12 +373,35 @@ fn model_picker_confirms_cancels_and_waits_for_authoritative_settings() {
     );
     app.input.insert_str("/model");
     submit(&mut app);
-    assert!(matches!(app.panel, Some(Panel::Model { selected: 0 })));
-    assert!(render(&mut app, 100, 30).contains("a（当前）"));
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        SessionCommand::RefreshModels
+    ));
+    assert!(render(&mut app, 100, 30).contains("正在获取服务商模型列表"));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.panel,
+        Some(Panel::Model { loading: true, .. })
+    ));
     handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(commands.try_recv().is_err());
     handle_command(&mut app, "model");
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        SessionCommand::RefreshModels
+    ));
+    handle_ui_event(
+        &mut app,
+        UiEvent::ModelSettings {
+            model: "a".into(),
+            models: vec!["a".into(), "b".into()],
+            reasoning_efforts: vec![],
+            reasoning_effort: None,
+            context_window: None,
+        },
+    );
+    assert!(render(&mut app, 100, 30).contains("a（当前）"));
     handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(commands.try_recv().unwrap(), SessionCommand::SelectModel(v) if v == "b"));

@@ -230,6 +230,7 @@ keys!(
     PanelTasks,
     PanelCommands,
     LoadingSessions,
+    LoadingModels,
     NoSessions,
     HistoryCount,
     NoHistoryMatches,
@@ -466,16 +467,16 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
             "没有可选模型，请配置 llm.models",
         ),
         NoteModelListFailed => (
-            "Could not load model list: {error}. Use /model <model-id> to enter one manually.",
-            "无法读取模型列表：{error}。可用 /model <模型ID> 手动指定。",
+            "Could not fetch provider models. Using the configured fallback list.",
+            "未能获取服务商模型列表，已使用配置中的备用模型列表。",
         ),
         NoteLoginEnv => (
             "Unset KOALA_PROVIDER, KOALA_BASE_URL, KOALA_API_KEY and KOALA_MODEL before using /login.",
             "使用 /login 前请取消 KOALA_PROVIDER、KOALA_BASE_URL、KOALA_API_KEY、KOALA_MODEL 环境变量覆盖。",
         ),
         NoteLoginSaveFailed => (
-            "Could not save provider configuration",
-            "无法保存模型服务配置",
+            "Could not save provider configuration. Check file permissions and TOML syntax, then retry.",
+            "无法保存模型服务配置，请检查文件权限及 TOML 格式后重试。",
         ),
         NoteNoReasoningEfforts => (
             "No reasoning efforts configured for this model (llm.reasoning_efforts)",
@@ -572,6 +573,7 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
         PanelTaskOutput => ("Task Output", "任务输出"),
         PanelTasks => ("Background Tasks", "后台任务"),
         PanelCommands => ("Commands", "命令"),
+        LoadingModels => ("Fetching provider models…", "正在获取服务商模型列表…"),
         LoadingSessions => ("Loading sessions…", "正在读取会话…"),
         NoSessions => ("No saved sessions", "暂无已保存的会话"),
         HistoryCount => ("{n} matches", "{n} 条"),
