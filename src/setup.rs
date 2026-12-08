@@ -1,5 +1,5 @@
 //! First-run configuration persistence.
-use crate::config::Config;
+use crate::config::{Config, LlmConfig};
 use anyhow::Context;
 use std::{fs, io::Write, path::Path};
 
@@ -34,6 +34,17 @@ pub fn valid_model(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+pub(crate) fn model_ids(field: &str) -> Option<Vec<&str>> {
+    let mut ids = Vec::new();
+    for id in field.lines().map(str::trim).filter(|id| !id.is_empty()) {
+        if !valid_model(id) || ids.contains(&id) {
+            return None;
+        }
+        ids.push(id);
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
 pub fn valid_provider(value: &str) -> bool {
     crate::llm::supports_provider(value)
 }
@@ -62,14 +73,39 @@ pub fn save_login(
         "invalid base URL"
     );
     anyhow::ensure!(valid_model(model), "invalid model");
-    save_login_fields(
+    write_login_fields(
         path,
         [Some(provider), Some(base_url), Some(api_key), Some(model)],
-    )
+        None,
+        None,
+    )?;
+    Ok(())
 }
 
-/// Save a first-run form without persisting values supplied by KOALA_*.
-pub(crate) fn save_login_fields(path: &Path, values: [Option<&str>; 4]) -> anyhow::Result<()> {
+/// Persist the form and return the same connection for live reconfiguration.
+/// None leaves an environment-controlled field alone.
+pub(crate) fn save_login_fields<'a>(
+    path: &Path,
+    mut values: [Option<&'a str>; 4],
+    preferred: Option<&'a str>,
+) -> anyhow::Result<LlmConfig> {
+    anyhow::ensure!(preferred.is_none_or(valid_model), "invalid preferred model");
+    if values[3].is_some_and(|s| s.trim().is_empty()) && preferred.is_some() {
+        values[3] = preferred;
+    }
+    let ids = values[3]
+        .map(|field| model_ids(field).context("invalid model list"))
+        .transpose()?;
+    values[3] = ids.as_ref().map(|ids| ids[0]);
+    write_login_fields(path, values, ids.as_deref(), preferred)
+}
+
+fn write_login_fields(
+    path: &Path,
+    values: [Option<&str>; 4],
+    ids: Option<&[&str]>,
+    preferred: Option<&str>,
+) -> anyhow::Result<LlmConfig> {
     let text = fs::read_to_string(path)?;
     let mut document: toml::Table = toml::from_str(&text)?;
     let llm = document
@@ -77,21 +113,12 @@ pub(crate) fn save_login_fields(path: &Path, values: [Option<&str>; 4]) -> anyho
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
         .context("llm must be a table")?;
-    let provider_changed = values[0].is_some_and(|provider| {
-        llm.get("provider")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("openai_compatible")
-            != provider
-    });
-    let changed = provider_changed
-        || values[1].is_some_and(|base_url| {
-            llm.get("base_url")
-                .and_then(toml::Value::as_str)
-                .unwrap_or("")
-                != base_url
-        });
+    let previous: LlmConfig = toml::Value::Table(llm.clone()).try_into()?;
+    let provider_changed = values[0].is_some_and(|provider| provider != previous.provider);
+    let changed = provider_changed || values[1].is_some_and(|url| url != previous.base_url);
     if changed {
         for key in [
+            "preferred_model",
             "models",
             "reasoning_efforts",
             "reasoning_effort",
@@ -108,6 +135,16 @@ pub(crate) fn save_login_fields(path: &Path, values: [Option<&str>; 4]) -> anyho
             }
         }
     }
+    if let Some(ids) = ids {
+        update_model_list(llm, ids, &previous.model);
+    }
+    if values[3].is_some() {
+        if let Some(id) = preferred.filter(|id| Some(*id) != values[3]) {
+            llm.insert("preferred_model".into(), id.into());
+        } else {
+            llm.remove("preferred_model");
+        }
+    }
     for (key, value) in ["provider", "base_url", "api_key", "model"]
         .into_iter()
         .zip(values)
@@ -116,6 +153,10 @@ pub(crate) fn save_login_fields(path: &Path, values: [Option<&str>; 4]) -> anyho
             llm.insert(key.into(), toml::Value::String(value.into()));
         }
     }
+    let saved: LlmConfig = toml::Value::Table(llm.clone()).try_into()?;
+    if values[3].is_some() {
+        saved.selectable_models().map_err(anyhow::Error::msg)?;
+    }
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> anyhow::Result<()> {
         write_private(&temporary, &toml::to_string_pretty(&document)?)?;
@@ -123,7 +164,45 @@ pub(crate) fn save_login_fields(path: &Path, values: [Option<&str>; 4]) -> anyho
         Ok(())
     })();
     let _ = fs::remove_file(&temporary);
-    result
+    result.map(|()| saved)
+}
+
+// Reuse complete TOML entries so per-model settings survive editing and reordering.
+fn update_model_list(llm: &mut toml::Table, ids: &[&str], old_default: &str) {
+    let mut profiles = match llm.remove("models") {
+        Some(toml::Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    };
+    if !old_default.is_empty() && old_default != ids[0] {
+        // Legacy top-level settings describe the old default model only.
+        let mut old = toml::Table::new();
+        for key in ["reasoning_efforts", "reasoning_effort", "context_window"] {
+            if let Some(value) = llm.remove(key) {
+                old.insert(key.into(), value);
+            }
+        }
+        if !old.is_empty() {
+            old.insert("model".into(), old_default.into());
+            profiles.push(old.into());
+        }
+    }
+    let mut rows = Vec::new();
+    for &id in ids {
+        if let Some(i) = profiles
+            .iter()
+            .position(|row| row.get("model").and_then(toml::Value::as_str) == Some(id))
+        {
+            rows.push(profiles.remove(i));
+        } else if id != ids[0] {
+            rows.push(toml::Value::Table(toml::Table::from_iter([(
+                "model".into(),
+                id.into(),
+            )])));
+        }
+    }
+    if !rows.is_empty() {
+        llm.insert("models".into(), rows.into());
+    }
 }
 
 /// None leaves an environment-controlled field unchanged on disk.
@@ -270,6 +349,65 @@ mod tests {
     }
 
     #[test]
+    fn editing_model_rows_preserves_settings_by_id_and_round_trips_the_default() {
+        let path = path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"
+[llm]
+model = "first"
+context_window = 7000
+[llm.headers]
+route = "test"
+[[llm.models]]
+model = "second"
+reasoning_efforts = ["low", "high"]
+reasoning_effort = "high"
+[[llm.models]]
+model = "removed"
+"#,
+        )
+        .unwrap();
+        let saved =
+            save_login_fields(&path, [None, None, None, Some("second\nfirst\nnew")], None).unwrap();
+        assert_eq!(saved.model, "second");
+        assert!(saved.context_window.is_none());
+        assert_eq!(saved.headers["route"], "test");
+        let file = fs::read_to_string(&path).unwrap();
+        let loaded: Config = toml::from_str(&file).unwrap();
+        for llm in [&saved, &loaded.llm] {
+            let models = llm.selectable_models().unwrap();
+            assert_eq!(
+                models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+                ["second", "first", "new"]
+            );
+            assert_eq!(models[0].reasoning_effort.as_deref(), Some("high"));
+            assert_eq!(models[1].context_window.unwrap().get(), 7000);
+            assert!(models[2].context_window.is_none());
+        }
+        for invalid in ["", "first\nfirst", "first\nbad id"] {
+            assert!(save_login_fields(&path, [None, None, None, Some(invalid)], None).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), file);
+        }
+        let changed = save_login_fields(
+            &path,
+            [Some("anthropic"), Some(""), None, Some("second\nnew")],
+            None,
+        )
+        .unwrap();
+        assert!(changed.headers.is_empty());
+        assert!(
+            changed
+                .selectable_models()
+                .unwrap()
+                .iter()
+                .all(|m| m.reasoning_efforts.is_empty() && m.context_window.is_none())
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn first_run_does_not_persist_environment_credentials() {
         let path = path();
         ensure_config(&path).unwrap();
@@ -277,6 +415,7 @@ mod tests {
         save_login_fields(
             &path,
             [Some("anthropic"), Some(""), None, Some("claude-new")],
+            None,
         )
         .unwrap();
         let text = fs::read_to_string(&path).unwrap();

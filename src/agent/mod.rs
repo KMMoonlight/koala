@@ -23,7 +23,7 @@ pub mod work;
 
 use crate::config::{Config, HooksConfig, LlmConfig, ModelConfig};
 use crate::i18n::{self, Key, Lang, LangCell};
-use crate::llm::{ImageAttachment, LlmClient, LlmError, Message};
+use crate::llm::{ImageAttachment, ListedModel, LlmClient, LlmError, Message};
 use agentmem::AgentMemory;
 use background::BackgroundManager;
 use event::{EventSender, UiEvent};
@@ -98,65 +98,74 @@ pub struct Agent {
     plan_mode: bool,
     pending_input: Option<String>,
     pending_images: Vec<ImageAttachment>,
-    provider: String,
-    base_url: String,
+    llm_config: LlmConfig,
+    catalog: &'static crate::model_catalog::ModelCatalog,
+}
+
+fn default_model<'a>(
+    cfg: &LlmConfig,
+    models: &'a [ModelConfig],
+    online: bool,
+) -> Result<&'a ModelConfig, String> {
+    let preferred = if online {
+        cfg.preferred_model.as_deref().unwrap_or(&cfg.model)
+    } else {
+        &cfg.model
+    };
+    models
+        .iter()
+        .find(|m| m.model == preferred)
+        .or_else(|| models.iter().find(|m| m.model == cfg.model))
+        .or_else(|| models.first())
+        .ok_or_else(|| "no selectable models".into())
 }
 
 impl Agent {
     pub async fn new(cfg: &Config) -> Result<Self, AgentError> {
+        // Headless callers with an explicit compatible model can send the first
+        // request directly. Interactive startup supplies its discovery result.
+        let names = if std::env::var_os("KOALA_MODEL").is_none()
+            && (cfg.llm.provider != "openai_compatible" || cfg.llm.preferred_model.is_some())
+        {
+            cfg.llm.discover_models().await.ok()
+        } else {
+            None
+        };
+        Self::new_with_models(cfg, names.as_deref()).await
+    }
+
+    pub(crate) async fn new_with_models(
+        cfg: &Config,
+        names: Option<&[ListedModel]>,
+    ) -> Result<Self, AgentError> {
         if cfg.llm.model.is_empty() {
             return Err(AgentError::MissingModel);
         }
-        let mut models = cfg
-            .llm
-            .selectable_models()
-            .map_err(AgentError::InvalidModelSettings)?;
         if !(1..=100).contains(&cfg.agent.compact_threshold) {
             return Err(AgentError::InvalidModelSettings(
                 "agent.compact_threshold must be a percentage from 1 to 100 (default 75); legacy byte budgets are no longer supported".into(),
             ));
         }
-        let catalog = crate::model_catalog::catalog().await;
+        let models = cfg
+            .llm
+            .available_models(names)
+            .map_err(AgentError::InvalidModelSettings)?;
+        let selected = default_model(&cfg.llm, &models, names.is_some())
+            .map_err(AgentError::InvalidModelSettings)?;
         let llm = LlmClient::with_provider(
             &cfg.llm.provider,
             &cfg.llm.base_url,
             &cfg.llm.api_key,
-            &cfg.llm.model,
+            &selected.model,
             &cfg.llm.headers,
         )?;
-        if cfg.llm.provider != "openai_compatible"
-            && let Ok(Ok(names)) =
-                tokio::time::timeout(std::time::Duration::from_secs(4), llm.list_model_names())
-                    .await
-        {
-            for name in names {
-                if !models.iter().any(|m| m.model == name) {
-                    models.push(ModelConfig {
-                        model: name,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        for model in &mut models {
-            model.context_window = catalog
-                .context_window_for_provider(&cfg.llm.provider, &cfg.llm.base_url, &model.model)
-                .and_then(std::num::NonZeroU64::new)
-                .or(model.context_window);
-        }
-        let selected = models
-            .iter()
-            .find(|m| m.model == cfg.llm.model)
-            .unwrap()
-            .clone();
+        let catalog = crate::model_catalog::catalog().await;
+        let context_window = catalog
+            .context_window_for_provider(&cfg.llm.provider, &cfg.llm.base_url, &selected.model)
+            .or(selected.context_window.map(|v| v.get()));
         let efforts = &selected.reasoning_efforts;
-        llm.set_context_window(selected.context_window.map(|v| v.get()));
-        llm.set_reasoning_effort(
-            selected
-                .reasoning_effort
-                .clone()
-                .or_else(|| efforts.first().cloned()),
-        );
+        llm.set_context_window(context_window);
+        llm.set_reasoning_effort(selected.reasoning_effort.clone());
         let mut extensions = crate::extensions::load(
             &cfg.extensions,
             tools::catalog::builtin_names().map(str::to_owned),
@@ -189,7 +198,7 @@ impl Agent {
             measured_input: None,
             file_versions: Default::default(),
             reasoning_efforts: efforts.clone(),
-            context_window: selected.context_window.map(|v| v.get()),
+            context_window,
             models,
             shared: Arc::new(SharedState {
                 trusted_project,
@@ -221,8 +230,8 @@ impl Agent {
             plan_mode: false,
             pending_input: None,
             pending_images: Vec::new(),
-            provider: cfg.llm.provider.clone(),
-            base_url: cfg.llm.base_url.clone(),
+            llm_config: cfg.llm.clone(),
+            catalog,
         })
     }
 
@@ -237,14 +246,16 @@ impl Agent {
     }
 
     pub fn select_model(&mut self, name: &str) -> Result<(), String> {
-        if self.provider != "openai_compatible"
+        if self.llm_config.provider != "openai_compatible"
             && crate::setup::valid_model(name)
             && !self.models.iter().any(|m| m.model == name)
         {
-            self.models.push(ModelConfig {
+            let mut model = ModelConfig {
                 model: name.into(),
                 ..Default::default()
-            });
+            };
+            model.resolve_effort(&self.llm_config.provider, None);
+            self.models.push(model);
         }
         let selected = self
             .models
@@ -253,109 +264,66 @@ impl Agent {
             .ok_or_else(|| {
                 i18n::fill(self.lang(), Key::ErrModelNotConfigured, &[("name", name)])
             })?;
-        let effort = selected
-            .reasoning_effort
-            .clone()
-            .or_else(|| selected.reasoning_efforts.first().cloned());
         self.measured_input = None;
-        self.shared.llm.select_model(selected.model.clone(), effort);
+        self.shared
+            .llm
+            .select_model(selected.model.clone(), selected.reasoning_effort.clone());
         self.reasoning_efforts = selected.reasoning_efforts.clone();
-        self.context_window = selected.context_window.map(|v| v.get());
+        self.context_window = self
+            .catalog
+            .context_window_for_provider(
+                &self.llm_config.provider,
+                &self.llm_config.base_url,
+                &selected.model,
+            )
+            .or(selected.context_window.map(|v| v.get()));
         self.shared.llm.set_context_window(self.context_window);
         Ok(())
     }
 
-    pub async fn configure_llm(&mut self, cfg: &LlmConfig) -> Result<Option<String>, String> {
-        let mut models = cfg.selectable_models()?;
-        let client = LlmClient::with_provider(
-            &cfg.provider,
-            &cfg.base_url,
-            &cfg.api_key,
-            &cfg.model,
-            &cfg.headers,
-        )
-        .map_err(|e| e.to_string())?;
-        let warning = if cfg.provider == "openai_compatible" {
-            None
-        } else {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), client.list_model_names())
-                .await
-            {
-                Ok(Ok(names)) => {
-                    for name in names {
-                        if !models.iter().any(|m| m.model == name) {
-                            models.push(ModelConfig {
-                                model: name,
-                                ..Default::default()
-                            });
-                        }
-                    }
-                    None
-                }
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(_) => Some("request timed out".into()),
-            }
-        };
-        let catalog = crate::model_catalog::catalog().await;
-        for model in &mut models {
-            model.context_window = catalog
-                .context_window_for_provider(&cfg.provider, &cfg.base_url, &model.model)
-                .and_then(std::num::NonZeroU64::new)
-                .or(model.context_window);
-        }
+    pub async fn configure_llm(
+        &mut self,
+        cfg: &LlmConfig,
+        names: Option<&[ListedModel]>,
+    ) -> Result<String, String> {
+        let models = cfg.available_models(names)?;
+        let selected = default_model(cfg, &models, names.is_some())?.model.clone();
         self.shared
             .llm
             .reconfigure(
                 &cfg.provider,
                 &cfg.base_url,
                 &cfg.api_key,
-                &cfg.model,
+                &selected,
                 &cfg.headers,
             )
             .map_err(|e| e.to_string())?;
+        self.llm_config = cfg.clone();
         self.models = models;
-        self.measured_input = None;
-        self.provider = cfg.provider.clone();
-        self.base_url = cfg.base_url.clone();
-        self.select_model(&cfg.model)?;
-        Ok(warning)
+        self.select_model(&selected)?;
+        Ok(selected)
     }
 
     pub async fn refresh_models(&mut self) -> Result<(), String> {
-        if self.provider == "openai_compatible" {
-            return Ok(());
-        }
-        let names = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.shared.llm.list_model_names(),
-        )
-        .await
-        .map_err(|_| "Model list request timed out".to_owned())?
-        .map_err(|e| e.to_string())?;
-        for name in names {
-            if !self.models.iter().any(|m| m.model == name) {
-                self.models.push(ModelConfig {
-                    model: name,
-                    ..Default::default()
-                });
+        let names = self.llm_config.discover_models().await;
+        let discovered = names.as_ref().ok().map(Vec::as_slice);
+        self.models = self.llm_config.available_models(discovered)?;
+        let active_id = self.shared.llm.model();
+        if let Some(active) = self.models.iter().find(|m| m.model == active_id) {
+            self.reasoning_efforts.clone_from(&active.reasoning_efforts);
+            let current = self.shared.llm.reasoning_effort();
+            if !current
+                .as_ref()
+                .is_some_and(|level| self.reasoning_efforts.contains(level))
+            {
+                self.shared
+                    .llm
+                    .set_reasoning_effort(active.reasoning_effort.clone());
             }
         }
-        let catalog = crate::model_catalog::catalog().await;
-        for model in &mut self.models {
-            model.context_window = catalog
-                .context_window_for_provider(&self.provider, &self.base_url, &model.model)
-                .and_then(std::num::NonZeroU64::new)
-                .or(model.context_window);
-        }
-        if let Some(selected) = self
-            .models
-            .iter()
-            .find(|m| m.model == self.shared.llm.model())
-        {
-            self.context_window = selected.context_window.map(|v| v.get());
-            self.shared.llm.set_context_window(self.context_window);
-        }
-        Ok(())
+        names
+            .map(|_| ())
+            .map_err(|_| "model list unavailable".into())
     }
 
     pub fn set_reasoning_effort(&self, requested: &str) -> Result<String, String> {

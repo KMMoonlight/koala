@@ -376,6 +376,8 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool
             format!(" · {}", text::clean(effort)),
             theme::text(),
         ));
+    } else if !app.reasoning_efforts.is_empty() {
+        spans.push(Span::styled(" · /effort", theme::muted()));
     }
     if let Some(capacity) = app.context_window {
         let usage = match app.context_used.filter(|_| capacity > 0) {

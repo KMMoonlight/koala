@@ -54,7 +54,8 @@ pub(super) fn content_height(app: &App) -> usize {
         Some(Panel::Sessions { .. }) => (app.sessions.len() * 2).clamp(1, 16),
         Some(Panel::Theme { .. }) => super::Theme::ALL.len(),
         Some(Panel::Permissions { .. }) => super::PermissionMode::ALL.len(),
-        Some(Panel::Model { .. }) => app.models.len(),
+        Some(Panel::Model { loading: true, .. }) => 1,
+        Some(Panel::Model { .. }) => app.models.len().max(1),
         Some(Panel::Effort { .. }) => app.reasoning_efforts.len(),
         Some(Panel::Todos { .. }) => todos(app).len().clamp(1, 16),
         Some(Panel::Help { .. }) => {
@@ -200,7 +201,19 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
                 .collect();
             f.render_widget(Paragraph::new(Text::from(lines)), area);
         }
-        Some(Panel::Model { selected }) => {
+        Some(Panel::Model { selected, loading }) => {
+            if *loading || app.models.is_empty() {
+                let key = if *loading {
+                    Key::LoadingModels
+                } else {
+                    Key::NoteNoModels
+                };
+                f.render_widget(
+                    Paragraph::new(i18n::text(app.lang, key)).style(theme::muted()),
+                    area,
+                );
+                return;
+            }
             let capacity = area.height as usize;
             let start = selected.saturating_sub(capacity.saturating_sub(1));
             let lines: Vec<_> = app

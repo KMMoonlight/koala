@@ -3,6 +3,8 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
+mod models;
+pub use models::{ListedModel, ModelEffort};
 mod provider;
 
 pub type BoxedDeltaStream = BoxStream<'static, Result<StreamDelta, LlmError>>;
@@ -64,6 +66,8 @@ pub enum LlmError {
     UnexpectedEof,
     #[error("response contained no choices")]
     EmptyResponse,
+    #[error("{0}")]
+    ModelList(&'static str),
 }
 
 impl From<genai::Error> for LlmError {
@@ -552,6 +556,18 @@ struct Connection {
     headers: Vec<(String, String)>,
 }
 
+impl Connection {
+    fn authenticate(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+        for (key, value) in &self.headers {
+            request = request.header(key, value);
+        }
+        request
+    }
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
@@ -640,11 +656,6 @@ impl LlmClient {
                 .collect(),
         };
         Ok(())
-    }
-
-    pub async fn list_model_names(&self) -> Result<Vec<String>, LlmError> {
-        let connection = self.connection.read().unwrap().clone();
-        provider::list_model_names(&connection).await
     }
 
     pub fn set_context_window(&self, window: Option<u64>) {
@@ -737,16 +748,10 @@ impl LlmClient {
                 include_usage: true,
             }),
         };
-        let mut req = self
-            .http
-            .post(format!(
-                "{}/chat/completions",
-                connection.base_url.trim_end_matches('/')
-            ))
-            .bearer_auth(&connection.api_key);
-        for (key, value) in &connection.headers {
-            req = req.header(key, value);
-        }
+        let req = connection.authenticate(self.http.post(format!(
+            "{}/chat/completions",
+            connection.base_url.trim_end_matches('/')
+        )));
         let resp = req.json(&request).send().await?;
         let status = resp.status();
         if !status.is_success() {

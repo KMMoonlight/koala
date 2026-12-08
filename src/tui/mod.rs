@@ -60,6 +60,7 @@ enum Panel {
     },
     Model {
         selected: usize,
+        loading: bool,
     },
     Effort {
         selected: usize,
@@ -262,19 +263,32 @@ impl App {
 
 pub async fn run(cfg: &Config) -> anyhow::Result<()> {
     let configured;
-    let cfg = if crate::setup::needs_setup(cfg) {
-        if !setup::run(cfg).await? {
-            return Ok(());
+    let (cfg, names) = if crate::setup::needs_setup(cfg) {
+        match setup::run(cfg).await? {
+            setup::SetupResult::Cancelled => return Ok(()),
+            setup::SetupResult::Saved(names) => {
+                configured = Config::load()?;
+                (&configured, names)
+            }
         }
-        configured = Config::load()?;
-        &configured
     } else {
-        cfg
+        let names = if std::env::var_os("KOALA_MODEL").is_some() {
+            None
+        } else {
+            cfg.llm.discover_models().await.ok()
+        };
+        (cfg, names)
     };
     let trusted = crate::project_trust::interactive(cfg)?;
-    let (handle, events) = session::spawn_tui(Agent::new(&trusted).await?);
+    let (handle, events) =
+        session::spawn_tui(Agent::new_with_models(&trusted, names.as_deref()).await?);
     let mut app = App::new(handle);
     app.configure_appearance(cfg);
+    if names.is_none() && std::env::var_os("KOALA_MODEL").is_none() {
+        app.push(EntryKind::Note(
+            i18n::text(app.lang, Key::NoteModelListFailed).into(),
+        ));
+    }
     app.model = cfg.llm.model.clone();
     app.directory = std::env::current_dir()?.display().to_string();
     match input::History::load(
@@ -333,6 +347,12 @@ async fn event_loop(
                 Some(Err(e)) => return Err(e.into()),
                 None => app.quit = true,
             },
+            names = setup::Form::next_discovery(app.login_form.as_mut()) => {
+                if let Some(form) = &mut app.login_form {
+                    let action = form.finish_discovery(names);
+                    handle_login_action(app, action);
+                }
+            }
             result = clipboard::next(&mut app.clipboard_pending) => clipboard::apply(app, result),
             result = clipboard::next_copy(&mut app.clipboard_copy_pending) => clipboard::apply_copy(app, result),
             ev = btw::next_event(&mut app.btw) => {
@@ -443,7 +463,10 @@ fn handle_ui_event(app: &mut App, ev: UiEvent) {
                 app.context_used = None;
                 app.token_usage = None;
             }
-            app.llm_config.model = model.clone();
+            if let Some(Panel::Model { selected, loading }) = &mut app.panel {
+                *selected = models.iter().position(|m| m == &model).unwrap_or(0);
+                *loading = false;
+            }
             app.model = model;
             app.models = models;
             app.reasoning_efforts = reasoning_efforts;
@@ -668,49 +691,34 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     sync_draft(app);
 }
 
-fn handle_key_inner(app: &mut App, key: KeyEvent) {
-    if let Some(form) = &mut app.login_form {
-        match form.handle(Event::Key(key)) {
-            setup::Action::Continue => {}
-            setup::Action::Cancel => {
-                app.login_form = None;
-            }
-            setup::Action::Save => {
-                let values = form.values();
-                let result = crate::config::koala_dir()
-                    .map(|dir| dir.join("config.toml"))
-                    .map_err(anyhow::Error::from)
-                    .and_then(|path| {
-                        crate::setup::save_login(
-                            &path, &values[0], &values[1], &values[2], &values[3],
-                        )
-                    });
-                match result {
-                    Ok(()) => {
-                        let mut llm = app.llm_config.clone();
-                        let changed = llm.provider != values[0] || llm.base_url != values[1];
-                        llm.provider = values[0].clone();
-                        llm.base_url = values[1].clone();
-                        llm.api_key = values[2].clone();
-                        llm.model = values[3].clone();
-                        if changed {
-                            llm.models.clear();
-                            llm.headers.clear();
-                            llm.reasoning_efforts.clear();
-                            llm.reasoning_effort = None;
-                            llm.context_window = None;
-                        }
-                        app.llm_config = llm.clone();
-                        app.session.send(SessionCommand::ConfigureLlm(llm));
-                        app.login_form = None;
-                    }
-                    Err(_) => {
-                        app.hint = Some(i18n::text(app.lang, Key::NoteLoginSaveFailed).into());
-                        app.login_form = None;
-                    }
+fn handle_login_action(app: &mut App, action: setup::Action) {
+    match action {
+        setup::Action::Continue => {}
+        setup::Action::Cancel => app.login_form = None,
+        setup::Action::Save => {
+            let Some(form) = &mut app.login_form else {
+                return;
+            };
+            let saved = crate::config::koala_dir()
+                .map_err(anyhow::Error::from)
+                .and_then(|dir| form.save(&dir.join("config.toml")));
+            match saved {
+                Ok(llm) => {
+                    app.llm_config = llm.clone();
+                    let names = form.take_models();
+                    app.session.send(SessionCommand::ConfigureLlm(llm, names));
+                    app.login_form = None;
                 }
+                Err(_) => form.save_failed(),
             }
         }
+    }
+}
+
+fn handle_key_inner(app: &mut App, key: KeyEvent) {
+    if let Some(form) = &mut app.login_form {
+        let action = form.handle(Event::Key(key));
+        handle_login_action(app, action);
         return;
     }
     if mouse::handle_key(app, key) {
@@ -1139,16 +1147,12 @@ fn handle_command(app: &mut App, cmd: &str) -> bool {
         }
         if let Some(name) = name {
             app.session.send(SessionCommand::SelectModel(name.into()));
-        } else if app.models.is_empty() {
-            app.push(EntryKind::Note(
-                i18n::text(app.lang, Key::NoteNoModels).into(),
-            ));
         } else {
-            if app.llm_config.provider != "openai_compatible" {
-                app.session.send(SessionCommand::RefreshModels);
-            }
-            let selected = app.models.iter().position(|m| m == &app.model).unwrap_or(0);
-            app.panel = Some(Panel::Model { selected });
+            app.session.send(SessionCommand::RefreshModels);
+            app.panel = Some(Panel::Model {
+                selected: 0,
+                loading: true,
+            });
         }
         return true;
     }
