@@ -125,7 +125,6 @@ struct App {
     clipboard_copy_pending: Option<clipboard::CopyPending>,
     clipboard_owner: clipboard::CopyOwner,
     mouse: mouse::State,
-    terminal_selection: bool,
     permission: Option<PermissionPrompt>,
     busy: bool,
     queue: queue::Queue,
@@ -189,7 +188,6 @@ impl App {
             clipboard_copy_pending: None,
             clipboard_owner: Default::default(),
             mouse: mouse::State::default(),
-            terminal_selection: true,
             permission: None,
             busy: false,
             queue: queue::Queue::default(),
@@ -314,12 +312,6 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
         Ok(()) => event_loop(&mut terminal, &mut app, events).await,
         Err(e) => Err(e.into()),
     };
-    if !app.terminal_selection {
-        let _ = crossterm::execute!(
-            terminal.backend_mut(),
-            crossterm::event::DisableMouseCapture
-        );
-    }
     let _ = crossterm::execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
@@ -336,14 +328,19 @@ async fn event_loop(
     app: &mut App,
     mut events: mpsc::UnboundedReceiver<UiEvent>,
 ) -> anyhow::Result<()> {
-    let mut keys = EventStream::new();
+    let _mouse_capture = mouse::Capture::start(std::io::stdout())?;
+    let mut keys = EventStream::new().filter(|event| {
+        std::future::ready(
+            !matches!(event, Ok(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved),
+        )
+    });
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         terminal.draw(|f| draw(f, app))?;
         tokio::select! {
             key = keys.next() => match key {
-                Some(Ok(event)) => handle_terminal_event(app, event, terminal.backend_mut())?,
+                Some(Ok(event)) => handle_terminal_event(app, event),
                 Some(Err(e)) => return Err(e.into()),
                 None => app.quit = true,
             },
@@ -390,36 +387,14 @@ async fn event_loop(
     }
 }
 
-fn handle_terminal_event(
-    app: &mut App,
-    event: Event,
-    terminal: &mut impl std::io::Write,
-) -> std::io::Result<()> {
+fn handle_terminal_event(app: &mut App, event: Event) {
     match event {
-        Event::Key(key)
-            if key.code == KeyCode::F(2)
-                && key.modifiers.is_empty()
-                && app.login_form.is_none() =>
-        {
-            if key.kind == KeyEventKind::Press {
-                if app.terminal_selection {
-                    crossterm::execute!(terminal, crossterm::event::EnableMouseCapture)?;
-                } else {
-                    crossterm::execute!(terminal, crossterm::event::DisableMouseCapture)?;
-                }
-                app.terminal_selection = !app.terminal_selection;
-                mouse::clear_selections(app);
-            }
-        }
         Event::Key(key) if matches!(key.code, KeyCode::Modifier(_)) => {}
         Event::Key(key) if key.kind != KeyEventKind::Release => handle_key(app, key),
         Event::Paste(text) => handle_paste(app, &text),
-        Event::Mouse(event) if app.login_form.is_none() && !app.terminal_selection => {
-            mouse::handle(app, event)
-        }
+        Event::Mouse(event) if app.login_form.is_none() => mouse::handle(app, event),
         _ => {}
     }
-    Ok(())
 }
 
 fn handle_ui_event(app: &mut App, ev: UiEvent) {

@@ -7,16 +7,12 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
-    draw_chat(f, app, app.terminal_selection);
-}
-
-fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
     if let Some(form) = &mut app.login_form {
         form.draw(f);
         return;
     }
     if let Some(side) = &mut app.btw {
-        draw_chat(f, &mut side.app, terminal_selection);
+        draw(f, &mut side.app);
         return;
     }
     mouse::begin_frame(app, f.area());
@@ -125,7 +121,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
         app.lang,
     );
     app.extension_ui.draw_status(f, rows[8]);
-    draw_statusbar(f, app, rows[9], terminal_selection);
+    draw_statusbar(f, app, rows[9]);
     // Modal overlays float over the transcript, dsh-TUI hosted-dialog style;
     // the composer and status bar stay visible underneath.
     if let Some((title, hint)) = panels::dialog_chrome(app) {
@@ -333,7 +329,7 @@ fn draw_input(
 
 /// Bottom bar: session metadata on the left, contextual key hints flushed
 /// right — the dsh-TUI status-row arrangement.
-fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool) {
+fn draw_statusbar(f: &mut Frame, app: &App, area: Rect) {
     if app.temporary {
         f.render_widget(
             Paragraph::new(
@@ -412,7 +408,7 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool
         ""
     } else if let Some(hint) = &app.hint {
         hint.as_str()
-    } else if !terminal_selection && mouse::has_selection(app) {
+    } else if mouse::has_selection(app) {
         i18n::text(app.lang, Key::SelectionCopyKeys)
     } else if app.transcript.detailed() {
         i18n::text(app.lang, Key::StatusBarHintBack)
@@ -421,12 +417,7 @@ fn draw_statusbar(f: &mut Frame, app: &App, area: Rect, terminal_selection: bool
     } else if !app.transcript.following() {
         i18n::text(app.lang, Key::StatusBarHintBottom)
     } else {
-        let copy_hint = i18n::text(app.lang, Key::TerminalSelectionActive);
-        if terminal_selection && Line::from(copy_hint).width() <= hint_space {
-            copy_hint
-        } else {
-            i18n::text(app.lang, Key::StatusBarHintHelp)
-        }
+        i18n::text(app.lang, Key::StatusBarHintHelp)
     };
     let hint_width = Line::from(hint).width();
     if hint_width > 0 && hint_width <= hint_space {
