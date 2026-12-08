@@ -1022,6 +1022,38 @@ fn render(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn long_draft_wraps_and_follows_the_cursor_when_typing_and_resizing() {
+    let mut app = app();
+    let text = "第一行中文。第二行中文。abcdefghijkl尾巴";
+    for ch in text.chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let frame = render(&mut app, 18, 24); // 12 display cells inside the composer
+    let rows: Vec<_> = frame.lines().collect();
+    let start = rows
+        .iter()
+        .position(|line| line.contains("第一行中文。"))
+        .unwrap();
+    assert!(rows[start + 1].contains("第二行中文。"));
+    assert!(rows[start + 2].contains("abcdefghijkl"));
+    assert!(rows[start + 3].contains("尾巴"));
+    handle_paste(&mut app, &"后续".repeat(24));
+    handle_paste(&mut app, "END");
+    assert!(render(&mut app, 18, 24).contains("END"));
+    app.input.move_cursor(tui_textarea::CursorMove::Head);
+    assert!(render(&mut app, 18, 24).contains("第一行中文。"));
+    app.input.move_cursor(tui_textarea::CursorMove::End);
+    assert!(render(&mut app, 40, 24).contains("END"));
+    assert_eq!(
+        app.input.lines(),
+        [format!("{text}{}END", "后续".repeat(24))]
+    );
+}
+
+#[test]
 fn page_up_starts_at_visible_bottom_and_new_output_stays_unread() {
     let mut app = app();
     app.push(EntryKind::Assistant(

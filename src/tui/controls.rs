@@ -35,7 +35,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.input.insert_newline();
             return true;
         }
-        return super::mentions::handle_key(app, key);
+        return super::mentions::handle_key(app, key) || app.composer.navigate(&mut app.input, key);
     }
     if app.permission.is_some() {
         return false;
@@ -114,6 +114,9 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
             _ => {}
         }
+    }
+    if app.composer.navigate(&mut app.input, key) {
+        return true;
     }
     match key.code {
         KeyCode::Up

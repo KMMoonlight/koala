@@ -2,6 +2,7 @@ use crate::config::{PermissionMode, Theme};
 mod attachments;
 mod btw;
 mod clipboard;
+mod composer;
 mod controls;
 mod extension_ui;
 mod graph;
@@ -115,6 +116,7 @@ struct App {
     background_count: usize,
     transcript: Transcript,
     input: TextArea<'static>,
+    composer: composer::Viewport,
     images: attachments::DraftImages,
     clipboard_pending: Option<clipboard::Pending>,
     clipboard_copy_pending: Option<clipboard::CopyPending>,
@@ -176,6 +178,7 @@ impl App {
             theme_path: None,
             background_count: 0,
             transcript: Transcript::default(),
+            composer: Default::default(),
             input: new_input(Lang::default()),
             images: attachments::DraftImages::default(),
             clipboard_pending: None,

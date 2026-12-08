@@ -83,7 +83,7 @@ fn output_drag_highlights_only_selected_text_and_keeps_draft() {
 }
 
 #[test]
-fn input_drag_respects_unicode_and_horizontal_and_vertical_viewports() {
+fn input_drag_respects_unicode_wrapping_and_scrolling() {
     let (session, _) = SessionHandle::test_channel();
     let mut app = app_with_mouse_capture(session);
     app.input.insert_str("a中文e\u{301}👩‍💻z");
@@ -112,6 +112,30 @@ fn input_drag_respects_unicode_and_horizontal_and_vertical_viewports() {
     let (x, y) = locate(&frame, "abcdef");
     drag(&mut app, (x + 1, y), (x + 4, y));
     assert_eq!(mouse::selected_text(&app).as_deref(), Some("bcd"));
+}
+
+#[test]
+fn wrapped_rows_share_cursor_positions_with_keyboard_and_mouse() {
+    let (session, _) = SessionHandle::test_channel();
+    let mut app = app_with_mouse_capture(session);
+    app.input.insert_str("abcdefghijkl");
+    let mut terminal = Terminal::new(TestBackend::new(18, 24)).unwrap();
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    let (x, y) = locate(terminal.backend().buffer(), "abcdefghijkl");
+    assert_eq!(terminal.get_cursor_position().unwrap(), (x, y + 1).into());
+    handle_paste(&mut app, "中文👩‍💻");
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    drag(&mut app, (x + 9, y), (x + 4, y + 1));
+    assert_eq!(mouse::selected_text(&app).as_deref(), Some("jkl中文"));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.input.cursor(), (0, 4));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(mouse::selected_text(&app).as_deref(), Some("efghijkl中文"));
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert_eq!(
+        terminal.get_cursor_position().unwrap(),
+        (x + 4, y + 1).into()
+    );
 }
 
 #[test]
