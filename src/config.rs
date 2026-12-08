@@ -1,4 +1,5 @@
 use crate::i18n::{self, Key, Lang};
+use crate::llm::{ListedModel, ModelEffort};
 pub use koala_extensions::ExtensionsConfig;
 use serde::Deserialize;
 use std::fs;
@@ -257,8 +258,33 @@ pub struct ModelConfig {
     pub context_window: Option<std::num::NonZeroU64>,
 }
 
+impl ModelConfig {
+    pub(crate) fn resolve_effort(&mut self, provider: &str, advertised: Option<&ModelEffort>) {
+        if !self.reasoning_efforts.is_empty() {
+            // Existing manual profiles default to their first level.
+            if self.reasoning_effort.is_none() {
+                self.reasoning_effort = self.reasoning_efforts.first().cloned();
+            }
+        } else if let Some(effort) = advertised {
+            self.reasoning_efforts.clone_from(&effort.levels);
+            self.reasoning_effort.clone_from(&effort.default);
+        } else if matches!(provider, "openai_compatible" | "deepseek")
+            && matches!(
+                self.model.strip_prefix("deepseek/").unwrap_or(&self.model),
+                "deepseek-flash"
+                    | "deepseek-v4.1-flash"
+                    | "deepseek-v4.1-flash-1017"
+                    | "deepseek-v4-pro"
+            )
+        {
+            // ID-only gateways may route these models with their own default.
+            self.reasoning_efforts = ["low", "high", "max"].map(str::to_owned).to_vec();
+        }
+    }
+}
+
 impl LlmConfig {
-    pub(crate) async fn discover_models(&self) -> Result<Vec<String>, crate::llm::LlmError> {
+    pub(crate) async fn discover_models(&self) -> Result<Vec<ListedModel>, crate::llm::LlmError> {
         let client = crate::llm::LlmClient::with_provider(
             &self.provider,
             &self.base_url,
@@ -266,30 +292,35 @@ impl LlmConfig {
             &self.model,
             &self.headers,
         )?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), client.list_model_names())
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.list_models())
             .await
             .map_err(|_| crate::llm::LlmError::ModelList("model list request timed out"))?
     }
 
     pub(crate) fn available_models(
         &self,
-        discovered: Option<&[String]>,
+        discovered: Option<&[ListedModel]>,
     ) -> Result<Vec<ModelConfig>, String> {
-        let configured = self.selectable_models()?;
-        let Some(names) = discovered else {
+        let mut configured = self.selectable_models()?;
+        let Some(list) = discovered else {
+            for model in &mut configured {
+                model.resolve_effort(&self.provider, None);
+            }
             return Ok(configured);
         };
         let mut profiles: std::collections::HashMap<_, _> = configured
             .into_iter()
             .map(|m| (m.model.clone(), m))
             .collect();
-        Ok(names
+        Ok(list
             .iter()
-            .map(|id| {
-                profiles.remove(id).unwrap_or_else(|| ModelConfig {
-                    model: id.clone(),
+            .map(|listed| {
+                let mut model = profiles.remove(&listed.id).unwrap_or_else(|| ModelConfig {
+                    model: listed.id.clone(),
                     ..Default::default()
-                })
+                });
+                model.resolve_effort(&self.provider, listed.effort.as_ref());
+                model
             })
             .collect())
     }
@@ -559,6 +590,50 @@ fn save_preference(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_efforts_prefer_manual_then_advertised_then_exact_id() {
+        let mut cfg = LlmConfig {
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            ..Default::default()
+        };
+        let profile = |cfg: &LlmConfig, effort: Option<ModelEffort>| {
+            cfg.available_models(Some(&[ListedModel {
+                id: cfg.model.clone(),
+                effort,
+            }]))
+            .unwrap()
+            .remove(0)
+        };
+        let known = profile(&cfg, None);
+        assert_eq!(known.reasoning_efforts, ["low", "high", "max"]);
+        assert!(known.reasoning_effort.is_none());
+        let advertised = ModelEffort {
+            levels: vec!["medium".into(), "high".into()],
+            default: Some("high".into()),
+        };
+        let discovered = profile(&cfg, Some(advertised.clone()));
+        assert_eq!(discovered.reasoning_efforts, ["medium", "high"]);
+        assert_eq!(discovered.reasoning_effort.as_deref(), Some("high"));
+        assert!(
+            profile(
+                &cfg,
+                Some(ModelEffort {
+                    levels: vec![],
+                    default: None
+                })
+            )
+            .reasoning_efforts
+            .is_empty()
+        );
+        cfg.reasoning_efforts = vec!["custom".into()];
+        let manual = profile(&cfg, Some(advertised));
+        assert_eq!(manual.reasoning_efforts, ["custom"]);
+        assert_eq!(manual.reasoning_effort.as_deref(), Some("custom"));
+        cfg.reasoning_efforts.clear();
+        cfg.model.push_str("-unknown");
+        assert!(profile(&cfg, None).reasoning_efforts.is_empty());
+    }
 
     #[test]
     fn classic_themes_parse_and_persist() {

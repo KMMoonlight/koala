@@ -23,7 +23,7 @@ pub mod work;
 
 use crate::config::{Config, HooksConfig, LlmConfig, ModelConfig};
 use crate::i18n::{self, Key, Lang, LangCell};
-use crate::llm::{ImageAttachment, LlmClient, LlmError, Message};
+use crate::llm::{ImageAttachment, ListedModel, LlmClient, LlmError, Message};
 use agentmem::AgentMemory;
 use background::BackgroundManager;
 use event::{EventSender, UiEvent};
@@ -136,7 +136,7 @@ impl Agent {
 
     pub(crate) async fn new_with_models(
         cfg: &Config,
-        names: Option<&[String]>,
+        names: Option<&[ListedModel]>,
     ) -> Result<Self, AgentError> {
         if cfg.llm.model.is_empty() {
             return Err(AgentError::MissingModel);
@@ -165,12 +165,7 @@ impl Agent {
             .or(selected.context_window.map(|v| v.get()));
         let efforts = &selected.reasoning_efforts;
         llm.set_context_window(context_window);
-        llm.set_reasoning_effort(
-            selected
-                .reasoning_effort
-                .clone()
-                .or_else(|| efforts.first().cloned()),
-        );
+        llm.set_reasoning_effort(selected.reasoning_effort.clone());
         let mut extensions = crate::extensions::load(
             &cfg.extensions,
             tools::catalog::builtin_names().map(str::to_owned),
@@ -255,10 +250,12 @@ impl Agent {
             && crate::setup::valid_model(name)
             && !self.models.iter().any(|m| m.model == name)
         {
-            self.models.push(ModelConfig {
+            let mut model = ModelConfig {
                 model: name.into(),
                 ..Default::default()
-            });
+            };
+            model.resolve_effort(&self.llm_config.provider, None);
+            self.models.push(model);
         }
         let selected = self
             .models
@@ -267,12 +264,10 @@ impl Agent {
             .ok_or_else(|| {
                 i18n::fill(self.lang(), Key::ErrModelNotConfigured, &[("name", name)])
             })?;
-        let effort = selected
-            .reasoning_effort
-            .clone()
-            .or_else(|| selected.reasoning_efforts.first().cloned());
         self.measured_input = None;
-        self.shared.llm.select_model(selected.model.clone(), effort);
+        self.shared
+            .llm
+            .select_model(selected.model.clone(), selected.reasoning_effort.clone());
         self.reasoning_efforts = selected.reasoning_efforts.clone();
         self.context_window = self
             .catalog
@@ -289,7 +284,7 @@ impl Agent {
     pub async fn configure_llm(
         &mut self,
         cfg: &LlmConfig,
-        names: Option<&[String]>,
+        names: Option<&[ListedModel]>,
     ) -> Result<String, String> {
         let models = cfg.available_models(names)?;
         let selected = default_model(cfg, &models, names.is_some())?.model.clone();
@@ -313,6 +308,19 @@ impl Agent {
         let names = self.llm_config.discover_models().await;
         let discovered = names.as_ref().ok().map(Vec::as_slice);
         self.models = self.llm_config.available_models(discovered)?;
+        let active_id = self.shared.llm.model();
+        if let Some(active) = self.models.iter().find(|m| m.model == active_id) {
+            self.reasoning_efforts.clone_from(&active.reasoning_efforts);
+            let current = self.shared.llm.reasoning_effort();
+            if !current
+                .as_ref()
+                .is_some_and(|level| self.reasoning_efforts.contains(level))
+            {
+                self.shared
+                    .llm
+                    .set_reasoning_effort(active.reasoning_effort.clone());
+            }
+        }
         names
             .map(|_| ())
             .map_err(|_| "model list unavailable".into())

@@ -250,8 +250,9 @@ Never Ask 会确认直接访问受保护路径的文件工具和可识别的只�
 
 ## 模型和思考档位
 
-底栏显示权限模式、模型、思考档位和上下文已用百分比，未配置的项目隐藏。例如在已有的
-`[llm]` 段中添加（推理档位按服务商能力填写；上下文容量通常自动识别）：
+在对话中输入 `/effort` 选择当前模型的推理强度，也可以直接输入档位，例如 `/effort high`。OpenAI 兼容端点和 DeepSeek 原生端点会从 `/models` 读取服务商公布的档位和默认值。兼容网关仅返回模型 ID 时，Koala 为已识别的 DeepSeek V4.1 Flash 和 V4 Pro 提供 `low`、`high`、`max`。此时默认强度由网关决定，选定后才会在请求中发送对应参数。具体可用值取决于网关。[DeepSeek 模型接口](https://api-docs.deepseek.com/api/list-models/)
+
+手动配置的档位优先。例如在已有的 `[llm]` 段中为默认模型添加以下配置，其他模型可在相应的 `[[llm.models]]` 段中填写。
 
 ```toml
 reasoning_efforts = ["low", "medium", "high"]
@@ -259,8 +260,7 @@ reasoning_effort = "medium"
 context_window = 128000
 ```
 
-`reasoning_effort` 必须在 `reasoning_efforts` 中；省略时使用列表第一项。未配置列表时不发送
-`reasoning_effort` 参数。模型容量优先根据服务商端点和精确模型 ID 从 [Models.dev](https://models.dev/) 目录解析；
+`reasoning_effort` 必须在 `reasoning_efforts` 中；省略时使用列表第一项。服务商没有声明默认档位时，自动发现的模型沿用服务商默认值。模型容量优先根据服务商端点和精确模型 ID 从 [Models.dev](https://models.dev/) 目录解析；
 `context_window` 是自动识别失败时使用的正整数兜底值，单位为 tokens。解析后的容量同时用于自动压缩和状态栏占用率。
 启动直接使用本地缓存或内置快照（2026-09-22）；缓存超过 24 小时后后台刷新，下一次启动使用新目录，网络失败不影响启动。
 目录缓存位于系统缓存目录的 `koala/models-context.json`，查询不发送 API 密钥或自定义请求头。

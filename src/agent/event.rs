@@ -34,7 +34,10 @@ pub enum SessionCommand {
     SetReasoningEffort(String),
     SelectModel(String),
     RefreshModels,
-    ConfigureLlm(crate::config::LlmConfig, Option<Vec<String>>),
+    ConfigureLlm(
+        crate::config::LlmConfig,
+        Option<Vec<crate::llm::ListedModel>>,
+    ),
     SetPermissionMode(crate::config::PermissionMode),
     /// Compact the conversation history now.
     Compact,

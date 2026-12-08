@@ -60,6 +60,29 @@ async fn compatible_discovery_uses_connection_headers_and_returns_distinct_usabl
 }
 
 #[tokio::test]
+async fn discovery_preserves_model_specific_reasoning_levels_and_valid_defaults() {
+    let response = r#"{"data":[
+        {"id":"reasoner","effort":{"supported_levels":["low","high","max","high","bad id"],"default_level":"high"}},
+        {"id":"other","supported_reasoning_levels":[{"effort":"medium"}],"default_reasoning_level":"unsupported"},
+        {"id":"plain"}
+    ]}"#;
+    for provider in ["openai_compatible", "deepseek"] {
+        let (url, server) = serve_once(response).await;
+        let client = LlmClient::with_provider(provider, &url, "", "", &HashMap::new()).unwrap();
+        let models = client.list_models().await.unwrap();
+        let effort = models[0].effort.as_ref().unwrap();
+        assert_eq!(models[0].id, "reasoner");
+        assert_eq!(effort.levels, ["low", "high", "max"]);
+        assert_eq!(effort.default.as_deref(), Some("high"));
+        let other = models[1].effort.as_ref().unwrap();
+        assert_eq!(other.levels, ["medium"]);
+        assert!(other.default.is_none());
+        assert!(models[2].effort.is_none());
+        assert!(server.await.unwrap().starts_with("GET /v1/models HTTP/1.1"));
+    }
+}
+
+#[tokio::test]
 async fn compatible_discovery_reports_unusable_lists_and_supports_keyless_endpoints() {
     for response in [r#"{"data":[]}"#, r#"{"data":[{"id":"bad id"}]}"#, "invalid"] {
         let (url, server) = serve_once(response).await;

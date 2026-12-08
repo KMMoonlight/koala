@@ -479,8 +479,8 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
             "无法保存模型服务配置，请检查文件权限及 TOML 格式后重试。",
         ),
         NoteNoReasoningEfforts => (
-            "No reasoning efforts configured for this model (llm.reasoning_efforts)",
-            "当前模型未配置思考档位（llm.reasoning_efforts）",
+            "No reasoning levels available. If your provider supports them, set reasoning_efforts for this model in config.toml.",
+            "当前模型未配置思考档位，也未发现可用档位。如果服务商支持，可在 config.toml 中为此模型设置 reasoning_efforts。",
         ),
         NoteToolInterrupted => (
             "Interrupted (completed operations were not rolled back)",

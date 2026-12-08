@@ -1,5 +1,9 @@
 use crate::config::LlmConfig;
-use crate::{config::Config, i18n::Lang, llm::PROVIDER_PRESETS};
+use crate::{
+    config::Config,
+    i18n::Lang,
+    llm::{ListedModel, PROVIDER_PRESETS},
+};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::future::BoxFuture;
 use ratatui::{
@@ -24,8 +28,8 @@ pub(super) struct Form {
     selected: usize,
     preset_selection: Option<usize>,
     connection: LlmConfig,
-    pending: Option<BoxFuture<'static, Option<Vec<String>>>>,
-    picker: Option<(Vec<String>, usize)>,
+    pending: Option<BoxFuture<'static, Option<Vec<ListedModel>>>>,
+    picker: Option<(Vec<ListedModel>, usize)>,
     lang: Lang,
     error: Option<String>,
 }
@@ -108,14 +112,14 @@ impl Form {
         }
         Action::Continue
     }
-    pub(super) async fn next_discovery(form: Option<&mut Self>) -> Option<Vec<String>> {
+    pub(super) async fn next_discovery(form: Option<&mut Self>) -> Option<Vec<ListedModel>> {
         match form.and_then(|form| form.pending.as_mut()) {
             Some(request) => request.await,
             None => std::future::pending().await,
         }
     }
 
-    pub(super) fn finish_discovery(&mut self, names: Option<Vec<String>>) -> Action {
+    pub(super) fn finish_discovery(&mut self, names: Option<Vec<ListedModel>>) -> Action {
         self.pending = None;
         let [provider, url, _, manual] = self.values();
         if let Some(names) = names.filter(|names| !names.is_empty()) {
@@ -123,12 +127,12 @@ impl Form {
                 provider == self.connection.provider && url == self.connection.base_url
             });
             let selected = preferred
-                .and_then(|id| names.iter().position(|m| m == id))
+                .and_then(|id| names.iter().position(|m| m.id == id))
                 .or_else(|| {
                     manual
                         .lines()
                         .next()
-                        .and_then(|id| names.iter().position(|m| m == id))
+                        .and_then(|id| names.iter().position(|m| m.id == id))
                 })
                 .unwrap_or(0);
             if !manual.is_empty() && crate::setup::model_ids(&manual).is_none() {
@@ -166,11 +170,11 @@ impl Form {
         let preferred = self
             .picker
             .as_ref()
-            .map(|(names, index)| names[*index].as_str());
+            .map(|(names, index)| names[*index].id.as_str());
         crate::setup::save_login_fields(path, updates, preferred)
     }
 
-    pub(super) fn take_models(&mut self) -> Option<Vec<String>> {
+    pub(super) fn take_models(&mut self) -> Option<Vec<ListedModel>> {
         self.picker.take().map(|(names, _)| names)
     }
 
@@ -345,7 +349,7 @@ impl Form {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let list = if let Some((models, index)) = &self.picker {
             Some((
-                models.iter().map(String::as_str).collect::<Vec<_>>(),
+                models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
                 *index,
                 self.error
                     .as_deref()
@@ -454,7 +458,7 @@ impl Form {
 
 /// Run before constructing the agent, so no provider or MCP starts before setup.
 pub(super) enum SetupResult {
-    Saved(Option<Vec<String>>),
+    Saved(Option<Vec<ListedModel>>),
     Cancelled,
 }
 
@@ -592,7 +596,10 @@ mod tests {
             form.handle(Event::Paste(manual.into()));
             form.submit();
             assert!(form.pending.is_some());
-            let remote = vec!["online-a".into(), "online-b".into()];
+            let remote = vec![
+                ListedModel::named("online-a"),
+                ListedModel::named("online-b"),
+            ];
             assert_eq!(
                 form.finish_discovery(Some(remote.clone())),
                 Action::Continue

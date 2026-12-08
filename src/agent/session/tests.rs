@@ -831,10 +831,13 @@ async fn configured_remote_and_fallback_choices_reach_chat_requests() {
     cfg.llm.preferred_model = Some("online-b".into());
     cfg.agent.memory_file = root.join("memory.md");
     cfg.agent.session_dir = root.join("sessions");
-    let remote = vec!["online-a".into(), "online-b".into()];
+    let remote = vec![
+        crate::llm::ListedModel::named("online-a"),
+        crate::llm::ListedModel::named("online-b"),
+    ];
     let agent = Agent::new_with_models(&cfg, Some(&remote)).await.unwrap();
     assert!(
-        matches!(agent.model_settings(), UiEvent::ModelSettings {model, models, ..} if model == "online-b" && models == remote)
+        matches!(agent.model_settings(), UiEvent::ModelSettings {model, models, ..} if model == "online-b" && models == ["online-a", "online-b"])
     );
     let (session, mut events) = spawn(agent);
     session.send(SessionCommand::Submit("online".into()));
@@ -845,6 +848,38 @@ async fn configured_remote_and_fallback_choices_reach_chat_requests() {
     session.send(SessionCommand::Submit("fallback".into()));
     receive_until(&mut events, |e| matches!(e, UiEvent::Done)).await;
     assert_eq!(mock.request().await["model"], "manual");
+    session.send(SessionCommand::Shutdown);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn id_only_deepseek_uses_gateway_default_until_the_user_chooses_an_effort() {
+    use crate::test_support::{MockLlm, stream};
+    let mut mock = MockLlm::start(vec![stream(serde_json::json!({"content":"ok"})); 2]).await;
+    let root =
+        std::env::temp_dir().join(format!("koala-effort-discovery-{}", uuid::Uuid::new_v4()));
+    let mut cfg = Config::default();
+    cfg.llm.model = "deepseek/deepseek-v4.1-flash".into();
+    cfg.llm.base_url = mock.url.clone();
+    cfg.agent.memory_file = root.join("memory.md");
+    cfg.agent.session_dir = root.join("sessions");
+    let names = [crate::llm::ListedModel::named(&cfg.llm.model)];
+    let agent = Agent::new_with_models(&cfg, Some(&names)).await.unwrap();
+    assert!(
+        matches!(agent.model_settings(), UiEvent::ModelSettings {reasoning_efforts, reasoning_effort: None, ..}
+        if reasoning_efforts == ["low", "high", "max"])
+    );
+    let (session, mut events) = spawn(agent);
+    session.send(SessionCommand::Submit("default".into()));
+    receive_until(&mut events, |e| matches!(e, UiEvent::Done)).await;
+    assert!(mock.request().await.get("reasoning_effort").is_none());
+    session.send(SessionCommand::SetReasoningEffort("max".into()));
+    receive_until(&mut events, |e| matches!(e, UiEvent::ModelSettings {reasoning_effort: Some(level), ..} if level == "max")).await;
+    session.send(SessionCommand::Submit("selected".into()));
+    receive_until(&mut events, |e| matches!(e, UiEvent::Done)).await;
+    let request = mock.request().await;
+    assert_eq!(request["model"], cfg.llm.model);
+    assert_eq!(request["reasoning_effort"], "max");
     session.send(SessionCommand::Shutdown);
     std::fs::remove_dir_all(root).unwrap();
 }
