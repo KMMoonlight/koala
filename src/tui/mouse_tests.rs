@@ -2,12 +2,6 @@ use super::*;
 use crossterm::event::{MouseButton, MouseEvent};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
-fn app_with_mouse_capture(session: SessionHandle) -> App {
-    let mut app = App::new(session);
-    app.terminal_selection = false;
-    app
-}
-
 fn render(app: &mut App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| draw(f, app)).unwrap();
@@ -37,9 +31,7 @@ fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) {
             row,
             modifiers: KeyModifiers::NONE,
         }),
-        &mut Vec::new(),
-    )
-    .unwrap();
+    );
 }
 
 fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
@@ -48,10 +40,27 @@ fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
     mouse(app, MouseEventKind::Up(MouseButton::Left), to);
 }
 
+#[cfg(unix)]
+#[test]
+fn chat_enables_mouse_reporting_and_restores_the_shell_on_exit() {
+    use crossterm::{
+        Command,
+        event::{DisableMouseCapture, EnableMouseCapture},
+    };
+    let mut bytes = Vec::new();
+    {
+        let _capture = mouse::Capture::start(&mut bytes).unwrap();
+    }
+    let mut expected = String::new();
+    EnableMouseCapture.write_ansi(&mut expected).unwrap();
+    DisableMouseCapture.write_ansi(&mut expected).unwrap();
+    assert_eq!(bytes, expected.as_bytes());
+}
+
 #[test]
 fn input_mouse_selection_can_be_replaced_without_sending() {
     let (session, mut commands) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("abcdef");
     let frame = render(&mut app, 80, 24);
     let (x, y) = locate(&frame, "abcdef");
@@ -68,7 +77,7 @@ fn input_mouse_selection_can_be_replaced_without_sending() {
 #[test]
 fn output_drag_highlights_only_selected_text_and_keeps_draft() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.push(EntryKind::Assistant("abcdef".into()));
     app.input.insert_str("draft");
     let before = render(&mut app, 80, 24);
@@ -85,7 +94,7 @@ fn output_drag_highlights_only_selected_text_and_keeps_draft() {
 #[test]
 fn input_drag_respects_unicode_wrapping_and_scrolling() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("a中文e\u{301}👩‍💻z");
     let frame = render(&mut app, 80, 24);
     let (x, y) = locate(&frame, "a中");
@@ -117,7 +126,7 @@ fn input_drag_respects_unicode_wrapping_and_scrolling() {
 #[test]
 fn wrapped_rows_share_cursor_positions_with_keyboard_and_mouse() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("abcdefghijkl");
     let mut terminal = Terminal::new(TestBackend::new(18, 24)).unwrap();
     terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -141,7 +150,7 @@ fn wrapped_rows_share_cursor_positions_with_keyboard_and_mouse() {
 #[test]
 fn output_selection_survives_wheel_scrolling_and_streaming() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.push(EntryKind::User(
         (0..40).map(|n| format!("line{n:02}\n")).collect(),
     ));
@@ -165,7 +174,7 @@ fn output_selection_survives_wheel_scrolling_and_streaming() {
 #[test]
 fn output_drag_can_extend_across_scrolled_rows() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.push(EntryKind::User(
         (0..40).map(|n| format!("line{n:02}\n")).collect(),
     ));
@@ -189,7 +198,7 @@ fn output_drag_can_extend_across_scrolled_rows() {
 #[test]
 fn escape_clears_selection_before_cancelling_and_overlay_blocks_hidden_text() {
     let (session, mut commands) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.busy = true;
     app.input.insert_str("abcdef");
     let frame = render(&mut app, 80, 24);
@@ -210,7 +219,7 @@ fn escape_clears_selection_before_cancelling_and_overlay_blocks_hidden_text() {
 #[test]
 fn resize_and_replaced_output_clear_stale_selection() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.push(EntryKind::Assistant("abcdef".into()));
     let frame = render(&mut app, 80, 24);
     let (x, y) = locate(&frame, "abcdef");
@@ -229,7 +238,7 @@ fn resize_and_replaced_output_clear_stale_selection() {
 #[test]
 fn mouse_targets_btw_and_escape_preserves_it_until_selection_is_cleared() {
     let (session, _commands) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("main draft");
     btw::open(&mut app, "");
     app.btw.as_mut().unwrap().app.input.insert_str("side draft");
@@ -256,7 +265,7 @@ fn copy_shortcuts_with_selection_do_not_cancel_or_clear_the_draft() {
         KeyModifiers::SUPER,
     ] {
         let (session, mut commands) = SessionHandle::test_channel();
-        let mut app = app_with_mouse_capture(session);
+        let mut app = App::new(session);
         app.busy = true;
         app.input.insert_str("draft");
         app.input.select_all();
@@ -277,7 +286,7 @@ fn copy_shortcuts_with_selection_do_not_cancel_or_clear_the_draft() {
 #[test]
 fn output_copy_preserves_selected_spaces_and_complete_unicode() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.push(EntryKind::User("a中文e\u{301}👩‍💻  z".into()));
     let frame = render(&mut app, 80, 24);
     let (x, y) = locate(&frame, "a中");
@@ -292,7 +301,7 @@ fn output_copy_preserves_selected_spaces_and_complete_unicode() {
 fn pressing_the_copy_modifier_keeps_the_output_selection() {
     use crossterm::event::ModifierKeyCode;
     let (session, mut commands) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.busy = true;
     app.push(EntryKind::Assistant("selected text".into()));
     let frame = render(&mut app, 80, 24);
@@ -305,12 +314,7 @@ fn pressing_the_copy_modifier_keeps_the_output_selection() {
         (ModifierKeyCode::LeftSuper, KeyModifiers::SUPER),
     ] {
         for code in [KeyCode::Modifier(modifier), KeyCode::Char('c')] {
-            handle_terminal_event(
-                &mut app,
-                Event::Key(KeyEvent::new(code, flags)),
-                &mut Vec::new(),
-            )
-            .unwrap();
+            handle_terminal_event(&mut app, Event::Key(KeyEvent::new(code, flags)));
         }
         assert_eq!(mouse::selected_text(&app).as_deref(), Some("selected"));
         assert!(commands.try_recv().is_err());
@@ -318,68 +322,9 @@ fn pressing_the_copy_modifier_keeps_the_output_selection() {
 }
 
 #[test]
-fn terminal_owns_input_and_output_selections_by_default() {
-    let (session, mut commands) = SessionHandle::test_channel();
-    let mut app = App::new(session);
-    app.input.insert_str("draft text");
-    app.push(EntryKind::Assistant("answer text".into()));
-    let frame = render(&mut app, 120, 24);
-    assert!(app.terminal_selection);
-    locate(&frame, "F2");
-    let input = locate(&frame, "draft text");
-    let end = (input.0 + 5, input.1);
-    drag(&mut app, input, end);
-    assert!(mouse::selected_text(&app).is_none());
-    let output = locate(&frame, "answer text");
-    drag(&mut app, output, (output.0 + 6, output.1));
-    assert!(mouse::selected_text(&app).is_none());
-    handle_terminal_event(
-        &mut app,
-        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)),
-        &mut Vec::new(),
-    )
-    .unwrap();
-    assert_eq!(app.input.lines(), ["draft text"]);
-    assert!(commands.try_recv().is_err());
-}
-
-#[cfg(unix)]
-#[test]
-fn f2_enables_and_releases_terminal_mouse_capture() {
-    use crossterm::Command;
-    let (session, mut commands) = SessionHandle::test_channel();
-    let mut app = App::new(session);
-    app.input.insert_str("draft text");
-    let mut bytes = Vec::new();
-    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
-    handle_terminal_event(&mut app, Event::Key(f2), &mut bytes).unwrap();
-    let mut expected = String::new();
-    crossterm::event::EnableMouseCapture
-        .write_ansi(&mut expected)
-        .unwrap();
-    assert_eq!(bytes, expected.as_bytes());
-    assert!(!app.terminal_selection);
-    let frame = render(&mut app, 120, 24);
-    let input = locate(&frame, "draft text");
-    let end = (input.0 + 5, input.1);
-    drag(&mut app, input, end);
-    assert_eq!(mouse::selected_text(&app).as_deref(), Some("draft"));
-
-    handle_terminal_event(&mut app, Event::Key(f2), &mut bytes).unwrap();
-    crossterm::event::DisableMouseCapture
-        .write_ansi(&mut expected)
-        .unwrap();
-    assert_eq!(bytes, expected.as_bytes());
-    assert!(app.terminal_selection);
-    drag(&mut app, input, end);
-    assert!(mouse::selected_text(&app).is_none());
-    assert!(commands.try_recv().is_err());
-}
-
-#[test]
 fn tiny_frames_and_mouse_outside_content_are_safe() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("a");
     for size in 1..=4 {
         render(&mut app, size, size);
@@ -392,7 +337,7 @@ fn tiny_frames_and_mouse_outside_content_are_safe() {
 #[test]
 fn dragging_above_input_scrolls_to_hidden_lines_without_losing_anchor() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input
         .insert_str("zero\none\ntwo\nthree\nfour\nfive\nsix");
     let frame = render(&mut app, 40, 24);
@@ -421,7 +366,7 @@ fn dragging_above_input_scrolls_to_hidden_lines_without_losing_anchor() {
 #[test]
 fn keyboard_input_selection_takes_over_after_clicking_output() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("draft");
     app.push(EntryKind::Assistant("answer".into()));
     let frame = render(&mut app, 80, 24);
@@ -434,7 +379,7 @@ fn keyboard_input_selection_takes_over_after_clicking_output() {
 #[test]
 fn hidden_input_selection_does_not_intercept_detailed_view_escape() {
     let (session, _) = SessionHandle::test_channel();
-    let mut app = app_with_mouse_capture(session);
+    let mut app = App::new(session);
     app.input.insert_str("draft");
     app.input.select_all();
     app.toggle_details();

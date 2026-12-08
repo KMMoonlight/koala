@@ -5,6 +5,23 @@ use crossterm::event::{MouseButton, MouseEvent};
 use ratatui::{Frame, layout::Rect, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Keep wheel events in the chat for the entire interactive event loop.
+pub(super) struct Capture<W: std::io::Write>(W);
+
+impl<W: std::io::Write> Capture<W> {
+    pub(super) fn start(writer: W) -> std::io::Result<Self> {
+        let mut capture = Self(writer);
+        crossterm::execute!(capture.0, crossterm::event::EnableMouseCapture)?;
+        Ok(capture)
+    }
+}
+
+impl<W: std::io::Write> Drop for Capture<W> {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(self.0, crossterm::event::DisableMouseCapture);
+    }
+}
+
 type Position = (usize, usize); // document row, display column
 
 #[derive(Clone, Copy)]
@@ -38,14 +55,6 @@ pub(super) struct State {
 
 fn blocked(app: &App) -> bool {
     app.panel.is_some() || app.permission.is_some() || app.extension_ui.active()
-}
-
-pub(super) fn clear_selections(app: &mut App) {
-    app.mouse = State::default();
-    app.input.cancel_selection();
-    if let Some(side) = &mut app.btw {
-        clear_selections(&mut side.app);
-    }
 }
 
 pub(super) fn has_selection(app: &App) -> bool {

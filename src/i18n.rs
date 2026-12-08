@@ -111,7 +111,6 @@ keys!(
     SelectionCopied,
     SelectionCopyFailed,
     SelectionCopyKeys,
-    TerminalSelectionActive,
     ImageLimit,
     ImageKeys,
     Current,
@@ -309,18 +308,10 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
         SelectionCopying => ("Copying selection…", "正在复制选区…"),
         SelectionCopied => ("Selection copied", "选区已复制"),
         SelectionCopyFailed => ("Could not copy: {error}", "复制失败：{error}"),
-        SelectionCopyKeys => (
-            "Ctrl+C copy · F2 terminal selection",
-            "Ctrl+C 复制 · F2 终端选区",
-        ),
-        TerminalSelectionActive if cfg!(target_os = "macos") => (
-            "⌘C copy · F2 mouse mode · ? help",
-            "⌘C 复制 · F2 鼠标模式 · ? 帮助",
-        ),
-        TerminalSelectionActive => (
-            "Terminal copy · F2 mouse mode · ? help",
-            "终端复制 · F2 鼠标模式 · ? 帮助",
-        ),
+        SelectionCopyKeys if cfg!(target_os = "macos") => {
+            ("⌘C / Ctrl+C copy selection", "⌘C / Ctrl+C 复制选区")
+        }
+        SelectionCopyKeys => ("Ctrl+C copy selection", "Ctrl+C 复制选区"),
         ImageLimit => ("At most 4 images per message", "每条消息最多 4 张图片"),
         ImageKeys => (
             "Enter sends · delete an [image N] marker to remove its image",
@@ -608,9 +599,8 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
              \n\
              Running & quitting\n\
              Esc closes a panel; with none open it interrupts the turn\n\
-             Drag to select, then use the terminal's Copy shortcut (⌘C on Mac) or menu\n\
-             F2 toggles Koala mouse mode for cursor placement, wheel scrolling and Ctrl+C to copy\n\
-             PageUp / PageDown scroll the conversation\n\
+             Drag to select · Ctrl+C copies · iTerm2: Option-drag then ⌘C for native copy\n\
+             Scroll the conversation with the wheel, trackpad, or PageUp / PageDown\n\
              Ctrl+C without a selection interrupts the turn; clears input when idle\n\
              Approval prompt: arrows select · Enter confirms · Esc denies\n\
              Ctrl+D (empty input) or /quit exits\n\
@@ -633,9 +623,8 @@ pub fn text(lang: Lang, key: Key) -> &'static str {
              \n\
              运行与退出\n\
              Esc 关闭面板；无面板时中断前台工作\n\
-             拖选文字后使用终端的复制快捷键（Mac 上为 ⌘C）或复制菜单\n\
-             F2 切换 Koala 鼠标模式，可点击定位、滚轮翻页、Ctrl+C 复制选区\n\
-             PageUp / PageDown 滚动对话\n\
+             拖选后 Ctrl+C 复制；iTerm2 可按住 Option 拖选后用 ⌘C 原生复制\n\
+             使用滚轮、触控板或 PageUp / PageDown 滚动对话\n\
              无选区时 Ctrl+C 中断前台工作；空闲时清空输入\n\
              权限确认：方向键选择 · Enter 确认 · Esc 拒绝\n\
              Ctrl+D（空输入）或 /quit 退出\n\

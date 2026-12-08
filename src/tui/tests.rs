@@ -1051,7 +1051,7 @@ fn long_pastes_count_graphemes_and_send_originals_in_order() {
     let first = "👩‍💻".repeat(1000);
     let second = "中".repeat(1000);
     handle_paste(&mut app, "[text 1000 chars] ");
-    handle_terminal_event(&mut app, Event::Paste(first.clone()), &mut Vec::new()).unwrap();
+    handle_terminal_event(&mut app, Event::Paste(first.clone()));
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE),
@@ -1592,9 +1592,7 @@ fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind) {
             row: 5,
             modifiers: KeyModifiers::NONE,
         }),
-        &mut Vec::new(),
-    )
-    .unwrap();
+    );
 }
 
 #[test]
@@ -1602,22 +1600,34 @@ fn mouse_wheel_scrolls_content_without_recalling_history() {
     use crossterm::event::MouseEventKind;
     for detailed in [false, true] {
         let mut app = app();
-        app.terminal_selection = false;
         app.history.record("old input").unwrap();
         app.input = input::editor("unsent draft", Lang::Zh);
         let cursor = app.input.cursor();
-        app.push(EntryKind::Assistant("history\n\n".repeat(40)));
+        app.push(EntryKind::Assistant(
+            (0..40).map(|n| format!("message-{n:02}\n\n")).collect(),
+        ));
         if detailed {
             app.toggle_details();
         }
-        render(&mut app, 80, 15);
+        render(&mut app, 80, 36);
         let bottom = app.transcript.scroll_offset();
         wheel(&mut app, MouseEventKind::ScrollUp);
         assert!(app.transcript.scroll_offset() < bottom);
         assert!(!app.transcript.following());
         assert_eq!(app.input.lines(), ["unsent draft"]);
         assert_eq!(app.input.cursor(), cursor);
+        // Continue past the oldest row: the chat stays at the start and the
+        // next downward gesture immediately moves within the same transcript.
+        for _ in 0..40 {
+            wheel(&mut app, MouseEventKind::ScrollUp);
+        }
+        assert_eq!(app.transcript.scroll_offset(), 0);
+        assert!(render(&mut app, 80, 36).contains("message-00"));
         wheel(&mut app, MouseEventKind::ScrollDown);
+        assert!(app.transcript.scroll_offset() > 0);
+        for _ in 0..40 {
+            wheel(&mut app, MouseEventKind::ScrollDown);
+        }
         assert_eq!(app.transcript.scroll_offset(), bottom);
         assert!(app.transcript.following());
         assert_eq!(app.input.lines(), ["unsent draft"]);
@@ -1628,7 +1638,6 @@ fn mouse_wheel_scrolls_content_without_recalling_history() {
 fn mouse_wheel_scrolls_modal_without_changing_permission() {
     use crossterm::event::MouseEventKind;
     let mut app = app();
-    app.terminal_selection = false;
     app.panel = Some(Panel::Help { scroll: 0 });
     wheel(&mut app, MouseEventKind::ScrollDown);
     assert!(matches!(app.panel, Some(Panel::Help { scroll }) if scroll > 0));
