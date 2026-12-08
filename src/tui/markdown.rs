@@ -240,7 +240,9 @@ impl Renderer {
         if columns == 0 {
             return;
         }
-        let cell_width = self.width.saturating_sub((columns - 1) * 3) / columns;
+        // Each cell has padding on both sides and shares its border with its neighbor.
+        let content_width = self.width.saturating_sub(3 * columns + 1);
+        let cell_width = content_width / columns;
         if cell_width < 6 {
             // Narrow terminals get labeled rows rather than clipped columns.
             for (index, row) in rows.iter().enumerate().skip(1) {
@@ -261,38 +263,49 @@ impl Renderer {
                 self.blank();
             }
         } else {
+            let widths: Vec<_> = (0..columns)
+                .map(|col| cell_width + usize::from(col < content_width % columns))
+                .collect();
+            let segments: Vec<_> = widths.iter().map(|width| "─".repeat(width + 2)).collect();
+            let rule = |left, joint: &str, right| {
+                Line::styled(
+                    format!("{left}{}{right}", segments.join(joint)),
+                    theme::muted(),
+                )
+            };
+            self.lines.push(rule('┌', "┬", '┐'));
             for (index, row) in rows.into_iter().enumerate() {
+                if index > 0 {
+                    self.lines.push(rule('├', "┼", '┤'));
+                }
                 let cells: Vec<_> = row
                     .into_iter()
-                    .map(|s| text::wrap(Line::from(s), cell_width))
+                    .zip(&widths)
+                    .map(|(s, &width)| text::wrap(Line::from(s), width))
                     .collect();
                 for line_index in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
-                    let mut line = Line::default();
-                    for col in 0..columns {
-                        if col > 0 {
-                            line.spans.push(Span::styled(" │ ", theme::muted()));
-                        }
+                    let mut line = Line::from(Span::styled("│", theme::muted()));
+                    for (col, &width) in widths.iter().enumerate() {
                         let cell = cells
                             .get(col)
                             .and_then(|c| c.get(line_index))
                             .cloned()
                             .unwrap_or_default();
-                        let pad = cell_width.saturating_sub(cell.width());
+                        let pad = width.saturating_sub(cell.width());
+                        line.spans.push(Span::raw(" "));
                         line.spans.extend(cell.spans.into_iter().map(|mut s| {
                             if index == 0 {
                                 s.style = theme::heading();
                             }
                             s
                         }));
-                        line.spans.push(Span::raw(" ".repeat(pad)));
+                        line.spans.push(Span::raw(" ".repeat(pad + 1)));
+                        line.spans.push(Span::styled("│", theme::muted()));
                     }
                     self.lines.push(line);
                 }
-                if index == 0 {
-                    self.lines
-                        .push(Line::styled("─".repeat(self.width), theme::muted()));
-                }
             }
+            self.lines.push(rule('└', "┴", '┘'));
         }
         self.blank();
     }
@@ -444,6 +457,27 @@ mod tests {
                 .flat_map(|l| &l.spans)
                 .any(|s| s.content == "let" && s.style == theme::heading())
         );
+    }
+
+    #[test]
+    fn table_borders_enclose_each_record_across_wrapped_and_empty_cells() {
+        let source = "| 名称 | 描述 |\n|---|---|\n| 甲 | 一二三四 |\n| 乙 | |";
+        let lines = render(source, 20, Lang::Zh);
+        assert_eq!(
+            plain(&lines),
+            [
+                "┌─────────┬────────┐",
+                "│ 名称    │ 描述   │",
+                "├─────────┼────────┤",
+                "│ 甲      │ 一二三 │",
+                "│         │ 四     │",
+                "├─────────┼────────┤",
+                "│ 乙      │        │",
+                "└─────────┴────────┘",
+            ]
+            .join("\n")
+        );
+        assert!(lines.iter().all(|line| line.width() == 20));
     }
 
     #[test]
