@@ -87,7 +87,7 @@ pub(super) async fn next(pending: &mut Option<Pending>) -> Result<Paste, String>
 
 pub(super) fn apply(app: &mut App, result: Result<Paste, String>) {
     app.clipboard_pending = None;
-    app.images.sync(&app.input);
+    app.images.sync(&app.input, &app.pastes);
     let result = match result {
         Ok(Paste::Image(_)) if app.images.len() >= crate::images::MAX_IMAGES => {
             Err(i18n::text(app.lang, Key::ImageLimit).into())
@@ -99,13 +99,7 @@ pub(super) fn apply(app: &mut App, result: Result<Paste, String>) {
             app.images.insert(&mut app.input, image);
             app.hint = Some(i18n::text(app.lang, Key::ImageKeys).into());
         }
-        Ok(Paste::Text(text)) => {
-            app.input
-                .insert_str(text::clean(&text.replace("\r\n", "\n").replace('\r', "\n")));
-            app.history.reset_navigation();
-            app.menu_dismissed = true;
-            app.hint = None;
-        }
+        Ok(Paste::Text(text)) => paste_text(app, &text),
         Err(error) => {
             app.hint = Some(i18n::fill(
                 app.lang,
@@ -114,7 +108,8 @@ pub(super) fn apply(app: &mut App, result: Result<Paste, String>) {
             ))
         }
     }
-    app.images.sync(&app.input);
+    app.pastes.sync(&app.input);
+    app.images.sync(&app.input, &app.pastes);
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Editable image markers. Keep a draft-local registry so editor undo can restore
 //! deleted markers, but only markers still in the text become sent attachments.
+use super::pastes::Pastes;
 use crate::llm::ImageAttachment;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -33,13 +34,17 @@ impl DraftImages {
         *self = Self::default();
     }
 
-    pub fn sync(&mut self, editor: &TextArea<'_>) {
-        self.active = self.ids(&editor.lines().join("\n"));
+    pub fn sync(&mut self, editor: &TextArea<'_>, pastes: &Pastes) {
+        if self.stored.is_empty() {
+            return;
+        }
+        self.active = self.ids(&editor.lines().join("\n"), pastes);
     }
 
-    fn ids(&self, text: &str) -> Vec<usize> {
+    fn ids(&self, text: &str, pastes: &Pastes) -> Vec<usize> {
         let mut seen = HashSet::new();
         markers(text)
+            .filter(|(_, range)| !pastes.contains(range.start))
             .filter_map(|(id, _)| (self.stored.contains_key(&id) && seen.insert(id)).then_some(id))
             .collect()
     }
@@ -75,26 +80,34 @@ impl DraftImages {
         };
         self.stored.insert(self.next_id, image);
         editor.insert_str(format!("{prefix}[image {}]{suffix}", self.next_id));
-        self.sync(editor);
     }
 
     /// Markers are UI controls, not part of the user's model prompt or text history.
-    pub fn text(&self, source: &str) -> String {
+    pub fn text(&self, source: &str, pastes: &Pastes) -> String {
         let mut text = source.to_owned();
         let ranges: Vec<_> = markers(source)
+            .filter(|(_, range)| !pastes.contains(range.start))
             .filter_map(|(id, range)| self.stored.contains_key(&id).then_some(range))
             .collect();
         for range in ranges.into_iter().rev() {
             text.replace_range(range, "");
         }
-        text.trim().to_owned()
+        if pastes.is_empty() {
+            text.trim().to_owned()
+        } else {
+            text
+        }
     }
 
-    pub fn take_message(&mut self, source: &str) -> (String, Vec<ImageAttachment>) {
+    pub fn take_message(
+        &mut self,
+        source: &str,
+        pastes: &Pastes,
+    ) -> (String, Vec<ImageAttachment>) {
         let mut draft = std::mem::take(self);
-        let text = draft.text(source);
+        let text = draft.text(source, pastes);
         let images = draft
-            .ids(source)
+            .ids(source, pastes)
             .into_iter()
             .filter_map(|id| draft.stored.remove(&id))
             .collect();
@@ -109,17 +122,23 @@ impl DraftImages {
         for image in images {
             self.insert(editor, image);
         }
+        self.sync(editor, &Pastes::default());
     }
 
     /// Backspace/Delete adjacent to or inside a marker removes it in one edit.
     /// Selections use the editor's normal deletion and undo behavior.
-    pub fn select_for_delete(&self, editor: &mut TextArea<'_>, backwards: bool) {
-        if editor.is_selecting() {
+    pub fn select_for_delete(&self, editor: &mut TextArea<'_>, backwards: bool, pastes: &Pastes) {
+        if editor.is_selecting() || self.stored.is_empty() {
             return;
         }
         let (row, col) = editor.cursor();
         let line = &editor.lines()[row];
+        let offset: usize = editor.lines()[..row]
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum();
         let span = markers(line)
+            .filter(|(_, range)| !pastes.contains(offset + range.start))
             .filter(|(id, _)| self.stored.contains_key(id))
             .find_map(|(_, range)| {
                 let start = line[..range.start].chars().count();

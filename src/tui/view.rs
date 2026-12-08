@@ -1,4 +1,4 @@
-use super::{App, logo, mouse, panels, permission, text, theme};
+use super::{App, composer, logo, mouse, panels, permission, text, theme};
 use crate::agent::event::TodoState;
 use crate::i18n::{self, Key};
 use ratatui::Frame;
@@ -31,7 +31,11 @@ fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
             .min(4)
             .min((area.height / 4) as usize) as u16
     };
-    let input_height = queue_height + (app.input.lines().len().clamp(1, 5) + 2) as u16;
+    // Two border cells and the two-cell prompt sit outside the draft.
+    let projection = app.pastes.project(&app.input);
+    let display = projection.as_ref().map_or(&app.input, |p| &p.display);
+    let draft = composer::Wrapped::new(display, area.width.saturating_sub(4));
+    let input_height = queue_height + draft.height() + 2;
     let todos = panels::todos(app);
     let todo_height =
         if app.transcript.detailed() || todos.iter().all(|t| t.status == TodoState::Done) {
@@ -96,6 +100,14 @@ fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
             rows[0],
         );
     }
+    if !app.transcript.detailed() {
+        let editor =
+            Layout::vertical([Constraint::Length(queue_height), Constraint::Min(1)]).split(rows[6]);
+        draw_queue(f, app, editor[0]);
+        app.composer = draw_input(f, app, editor[1], &draft, display);
+    } else {
+        app.composer = Default::default();
+    }
     draw_transcript(f, app, rows[1]);
     panels::draw_todos(f, app, rows[2]);
     panels::draw_menu(f, app, rows[3]);
@@ -106,12 +118,6 @@ fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
         crate::extensions::Placement::AboveEditor,
         app.lang,
     );
-    if !app.transcript.detailed() {
-        let editor =
-            Layout::vertical([Constraint::Length(queue_height), Constraint::Min(1)]).split(rows[6]);
-        draw_queue(f, app, editor[0]);
-        draw_input(f, app, editor[1]);
-    }
     app.extension_ui.draw_inline(
         f,
         rows[7],
@@ -269,7 +275,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
     // Show the newest entries, including the one ↑ will retrieve.
     let skip = app.queue.pending.len().saturating_sub(visible);
     for (index, draft) in app.queue.pending.iter().enumerate().skip(skip) {
-        let mut preview = text::clean(&draft.text).replace('\n', " ↵ ");
+        let mut preview = text::clean(&draft.pastes.preview(&draft.text)).replace('\n', " ↵ ");
         if !draft.images.is_empty() {
             preview.push_str(&format!(" [Image ×{}]", draft.images.len()));
         }
@@ -281,7 +287,13 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_input(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    draft: &composer::Wrapped,
+    display: &super::TextArea,
+) -> composer::Viewport {
     let border_style = if app.permission.is_some() {
         theme::border()
     } else if app.plan_mode {
@@ -304,26 +316,19 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let input = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).split(inner);
-    f.render_widget(Paragraph::new("❯").style(theme::accent()), input[0]);
-    f.render_widget(&app.input, input[1]);
-    mouse::record_input(app, input[1]);
-    // TextArea marks its cursor with REVERSED after applying Unicode widths and
-    // viewport scrolling. Reuse that position for the terminal's native bar.
+    let prompt_width = inner.width.saturating_sub(1).min(2);
+    let prompt = Rect::new(inner.x, inner.y, prompt_width, inner.height);
+    f.render_widget(Paragraph::new("❯").style(theme::accent()), prompt);
+    let mut viewport = app.composer;
+    viewport.area = Rect::new(
+        prompt.right(),
+        inner.y,
+        inner.width - prompt_width,
+        inner.height,
+    );
     let focused = app.panel.is_none() && app.permission.is_none() && !app.extension_ui.active();
-    let mut cursor = None;
-    for y in input[1].top()..input[1].bottom() {
-        for x in input[1].left()..input[1].right() {
-            let cell = &mut f.buffer_mut()[(x, y)];
-            if cell.modifier.contains(ratatui::style::Modifier::REVERSED) {
-                cell.modifier.remove(ratatui::style::Modifier::REVERSED);
-                cursor.get_or_insert((x, y));
-            }
-        }
-    }
-    if focused && let Some(position) = cursor {
-        f.set_cursor_position(position);
-    }
+    draft.draw(f, display, &mut viewport, focused);
+    viewport
 }
 
 /// Bottom bar: session metadata on the left, contextual key hints flushed

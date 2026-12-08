@@ -1022,6 +1022,172 @@ fn render(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn long_pastes_count_graphemes_and_send_originals_in_order() {
+    let (session, mut commands) = SessionHandle::test_channel();
+    let mut app = test_app(session);
+    let first = "👩‍💻".repeat(1000);
+    let second = "中".repeat(1000);
+    handle_paste(&mut app, "[text 1000 chars] ");
+    handle_terminal_event(&mut app, Event::Paste(first.clone()), &mut Vec::new()).unwrap();
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE),
+    );
+    clipboard::apply(&mut app, Ok(clipboard::Paste::Text(second.clone())));
+    let frame = render(&mut app, 100, 24);
+    assert!(frame.contains("[text 1000 chars] [text 1000 chars]|[text 1000 chars]"));
+    assert!(!frame.contains("👩‍💻"));
+    assert!(commands.try_recv().is_err());
+    let expected = format!("[text 1000 chars] {first}|{second}");
+    submit(&mut app);
+    assert_eq!(app.history.entries, std::slice::from_ref(&expected));
+    assert!(matches!(commands.try_recv(), Ok(SessionCommand::Submit(s)) if s == expected));
+}
+
+#[test]
+fn multiline_paste_keeps_code_whitespace_and_literal_image_markers() {
+    let (session, mut commands) = SessionHandle::test_channel();
+    let mut app = test_app(session);
+    let code = "// code\n\t[image 1]\n\t中\n\nend\n";
+    handle_paste(&mut app, &code.replace('\n', "\r\n"));
+    let image = crate::images::from_rgba(1, 1, &[12, 34, 56, 255]).unwrap();
+    clipboard::apply(&mut app, Ok(clipboard::Paste::Image(image.clone())));
+    let count = code.chars().count();
+    assert!(render(&mut app, 80, 24).contains(&format!("[text {count} chars]")));
+    submit(&mut app);
+    assert!(
+        matches!(commands.try_recv(), Ok(SessionCommand::SubmitWithImages { text, images }) if text == code && images == [image])
+    );
+}
+
+#[test]
+fn temporary_question_preserves_pasted_whitespace_and_stays_out_of_history() {
+    let (session, mut main_rx) = SessionHandle::test_channel();
+    let mut app = test_app(session);
+    app.input.insert_str("/btw ");
+    let code = "\tstart\n\n中文\n\nend\n";
+    handle_paste(&mut app, code);
+    submit(&mut app);
+    let SessionCommand::OpenBtw { mut commands, .. } = main_rx.try_recv().unwrap() else {
+        panic!("expected a side conversation");
+    };
+    assert!(matches!(commands.try_recv(), Ok(SessionCommand::Submit(s)) if s == code));
+    assert!(app.history.entries.is_empty());
+}
+
+#[test]
+fn pasted_literal_marker_does_not_keep_a_deleted_image_alive() {
+    let (session, mut commands) = SessionHandle::test_channel();
+    let mut app = test_app(session);
+    let image = crate::images::from_rgba(1, 1, &[12, 34, 56, 255]).unwrap();
+    clipboard::apply(&mut app, Ok(clipboard::Paste::Image(image)));
+    let code = "// code\n\t[image 1]\n\t中\n\nend\n";
+    handle_paste(&mut app, code);
+    app.input.move_cursor(tui_textarea::CursorMove::Top);
+    app.input.move_cursor(tui_textarea::CursorMove::Head);
+    handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    submit(&mut app);
+    assert!(matches!(commands.try_recv(), Ok(SessionCommand::Submit(s)) if s == code));
+}
+
+#[test]
+fn queued_paste_reopens_folded_and_remains_editable() {
+    let (session, mut commands) = SessionHandle::test_channel();
+    let mut app = test_app(session);
+    app.busy = true;
+    let code = "  abc\n".repeat(6);
+    handle_paste(&mut app, &code);
+    submit(&mut app);
+    assert!(render(&mut app, 100, 24).contains("[text 36 chars]"));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(render(&mut app, 100, 24).contains("[text 36 chars]"));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert!(render(&mut app, 100, 24).contains("abc"));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+    );
+    submit(&mut app);
+    handle_ui_event(&mut app, UiEvent::Done);
+    assert!(
+        matches!(commands.try_recv(), Ok(SessionCommand::Submit(s)) if s == format!("{}!\n", code.trim_end()))
+    );
+}
+
+#[test]
+fn fold_threshold_and_atomic_deletion_apply_to_individual_pastes() {
+    let mut app = app();
+    let short = "x".repeat(999);
+    handle_paste(&mut app, &short);
+    handle_paste(&mut app, "a\nb\nc\nd\ne");
+    assert!(app.pastes.is_empty());
+    let long = "a\nb\nc\nd\ne\nf";
+    handle_paste(&mut app, long);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    );
+    assert_eq!(
+        app.input.lines().join("\n"),
+        format!("{short}a\nb\nc\nd\ne")
+    );
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    );
+    assert!(app.input.lines().join("\n").ends_with(long));
+}
+
+#[test]
+fn replacement_paste_replaces_an_equal_fold_without_overlapping_ranges() {
+    let mut app = app();
+    let body = "x".repeat(1000);
+    handle_paste(&mut app, &body);
+    handle_paste(&mut app, &body);
+    app.input.select_all();
+    handle_paste(&mut app, &body);
+    assert_eq!(
+        render(&mut app, 80, 24)
+            .matches("[text 1000 chars]")
+            .count(),
+        1
+    );
+    assert_eq!(app.input.lines(), [body]);
+}
+
+#[test]
+fn long_draft_wraps_and_follows_the_cursor_when_typing_and_resizing() {
+    let mut app = app();
+    let text = "第一行中文。第二行中文。abcdefghijkl尾巴";
+    for ch in text.chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    let frame = render(&mut app, 18, 24); // 12 display cells inside the composer
+    let rows: Vec<_> = frame.lines().collect();
+    let start = rows
+        .iter()
+        .position(|line| line.contains("第一行中文。"))
+        .unwrap();
+    assert!(rows[start + 1].contains("第二行中文。"));
+    assert!(rows[start + 2].contains("abcdefghijkl"));
+    assert!(rows[start + 3].contains("尾巴"));
+    handle_paste(&mut app, &"后续".repeat(24));
+    handle_paste(&mut app, "END");
+    assert!(render(&mut app, 18, 24).contains("END"));
+    app.input.move_cursor(tui_textarea::CursorMove::Head);
+    assert!(render(&mut app, 18, 24).contains("第一行中文。"));
+    app.input.move_cursor(tui_textarea::CursorMove::End);
+    assert!(render(&mut app, 40, 24).contains("END"));
+    assert_eq!(
+        app.input.lines(),
+        [format!("{text}{}END", "后续".repeat(24))]
+    );
+}
+
+#[test]
 fn page_up_starts_at_visible_bottom_and_new_output_stays_unread() {
     let mut app = app();
     app.push(EntryKind::Assistant(

@@ -3,7 +3,6 @@
 use super::*;
 use crossterm::event::{MouseButton, MouseEvent};
 use ratatui::{Frame, layout::Rect, text::Line};
-use tui_textarea::CursorMove;
 use unicode_segmentation::UnicodeSegmentation;
 
 type Position = (usize, usize); // document row, display column
@@ -31,8 +30,6 @@ pub(super) struct State {
     frame: Rect,
     context: Option<(Lang, bool)>,
     output_area: Rect,
-    input_area: Rect,
-    input_top: Position,
     output: Option<Selection>,
     dragging: Option<Target>,
     pointer: (u16, u16),
@@ -70,25 +67,7 @@ pub(super) fn begin_frame(app: &mut App, frame: Rect) {
     }
     app.mouse.frame = frame;
     app.mouse.context = Some(context);
-    app.mouse.input_area = Rect::default();
     app.mouse.output_area = Rect::default();
-}
-
-pub(super) fn record_input(app: &mut App, area: Rect) {
-    if blocked(app) || area.is_empty() {
-        return;
-    }
-    app.mouse.input_area = area;
-    // TextArea keeps its viewport private. InViewport on a clone reads the
-    // actual viewport without changing the editor, cursor, selection or undo.
-    let mut probe = app.input.clone();
-    probe.cancel_selection();
-    probe.move_cursor(CursorMove::Jump(0, 0));
-    probe.move_cursor(CursorMove::InViewport);
-    let top = probe.cursor().0;
-    probe.move_cursor(CursorMove::Jump(app.input.cursor().0 as u16, 0));
-    probe.move_cursor(CursorMove::InViewport);
-    app.mouse.input_top = (top, probe.cursor().1);
 }
 
 fn line_text(line: &Line<'_>) -> String {
@@ -121,21 +100,6 @@ fn output_position(app: &App, (x, y): (u16, u16)) -> Option<Position> {
         .min(lines.len() - 1);
     let col = x.clamp(area.x, area.right()).saturating_sub(area.x) as usize;
     Some((row, column(&line_text(&lines[row]), col).1))
-}
-
-fn move_input(app: &mut App, (x, y): (u16, u16)) {
-    let area = app.mouse.input_area;
-    if area.is_empty() {
-        return;
-    }
-    let row = (app.mouse.input_top.0
-        + y.clamp(area.y, area.bottom() - 1).saturating_sub(area.y) as usize)
-        .min(app.input.lines().len() - 1);
-    let display =
-        app.mouse.input_top.1 + x.clamp(area.x, area.right()).saturating_sub(area.x) as usize;
-    let col = column(&app.input.lines()[row], display).0;
-    app.input
-        .move_cursor(CursorMove::Jump(row as u16, col as u16));
 }
 
 fn output_text(lines: &[Line<'_>], selection: &Selection) -> String {
@@ -243,8 +207,8 @@ pub(super) fn handle(app: &mut App, event: MouseEvent) {
             app.mouse.output = None;
             app.mouse.dragging = None;
             app.input.cancel_selection();
-            if app.mouse.input_area.contains(pointer.into()) {
-                move_input(app, pointer);
+            if app.composer.area.contains(pointer.into()) {
+                app.composer.point(&mut app.input, &app.pastes, pointer);
                 app.input.start_selection();
                 app.mouse.dragging = Some(Target::Input);
             } else if app.mouse.output_area.contains(pointer.into())
@@ -263,32 +227,7 @@ pub(super) fn handle(app: &mut App, event: MouseEvent) {
         MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
             app.mouse.pointer = pointer;
             match app.mouse.dragging {
-                Some(Target::Input) => {
-                    if matches!(event.kind, MouseEventKind::Drag(_)) {
-                        let area = app.mouse.input_area;
-                        if !area.is_empty() {
-                            let rows = if event.row < area.y {
-                                -1
-                            } else if event.row >= area.bottom() {
-                                1
-                            } else {
-                                0
-                            };
-                            let cols = if event.column < area.x {
-                                -1
-                            } else if event.column >= area.right() {
-                                1
-                            } else {
-                                0
-                            };
-                            if rows != 0 || cols != 0 {
-                                app.input.scroll((rows, cols));
-                                record_input(app, area);
-                            }
-                        }
-                    }
-                    move_input(app, pointer);
-                }
+                Some(Target::Input) => app.composer.point(&mut app.input, &app.pastes, pointer),
                 Some(Target::Output) => {
                     if matches!(event.kind, MouseEventKind::Drag(_)) {
                         let area = app.mouse.output_area;
@@ -354,16 +293,12 @@ pub(super) fn autoscrolling(app: &App) -> bool {
         return false;
     }
     let area = match app.mouse.dragging {
-        Some(Target::Input) => app.mouse.input_area,
+        Some(Target::Input) => app.composer.area,
         Some(Target::Output) => app.mouse.output_area,
         None => return false,
     };
-    let (x, y) = app.mouse.pointer;
-    !area.is_empty()
-        && (y < area.y
-            || y >= area.bottom()
-            || matches!(app.mouse.dragging, Some(Target::Input))
-                && (x < area.x || x >= area.right()))
+    let (_, y) = app.mouse.pointer;
+    !area.is_empty() && (y < area.y || y >= area.bottom())
 }
 
 pub(super) fn tick(app: &mut App) {

@@ -3,6 +3,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Treat model/tool output as text, never terminal escape sequences.
 pub fn clean(text: &str) -> String {
+    clean_with_tabs(text, "    ")
+}
+
+pub(super) fn clean_paste(text: &str) -> String {
+    clean_with_tabs(&text.replace("\r\n", "\n").replace('\r', "\n"), "\t")
+}
+
+fn clean_with_tabs(text: &str, tab: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -24,7 +32,7 @@ pub fn clean(text: &str) -> String {
                 }
                 _ => {}
             },
-            '\t' => out.push_str("    "),
+            '\t' => out.push_str(tab),
             '\n' => out.push('\n'),
             c if !c.is_control() => out.push(c),
             _ => {}

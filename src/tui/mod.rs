@@ -2,6 +2,7 @@ use crate::config::{PermissionMode, Theme};
 mod attachments;
 mod btw;
 mod clipboard;
+mod composer;
 mod controls;
 mod extension_ui;
 mod graph;
@@ -13,6 +14,7 @@ mod mouse;
 #[cfg(test)]
 mod mouse_tests;
 mod panels;
+mod pastes;
 mod permission;
 mod queue;
 #[cfg(test)]
@@ -115,7 +117,9 @@ struct App {
     background_count: usize,
     transcript: Transcript,
     input: TextArea<'static>,
+    composer: composer::Viewport,
     images: attachments::DraftImages,
+    pastes: pastes::Pastes,
     clipboard_pending: Option<clipboard::Pending>,
     clipboard_copy_pending: Option<clipboard::CopyPending>,
     clipboard_owner: clipboard::CopyOwner,
@@ -176,8 +180,10 @@ impl App {
             theme_path: None,
             background_count: 0,
             transcript: Transcript::default(),
+            composer: Default::default(),
             input: new_input(Lang::default()),
             images: attachments::DraftImages::default(),
+            pastes: Default::default(),
             clipboard_pending: None,
             clipboard_copy_pending: None,
             clipboard_owner: Default::default(),
@@ -490,9 +496,13 @@ fn handle_ui_event(app: &mut App, ev: UiEvent) {
             ));
             queue::cancelled(app);
         }
-        UiEvent::DraftImages(images) => app.images.restore(&mut app.input, images),
+        UiEvent::DraftImages(images) => {
+            app.images.restore(&mut app.input, images);
+            sync_draft(app);
+        }
         UiEvent::Draft(draft) => {
             app.images.clear();
+            app.pastes = Default::default();
             app.clipboard_pending = None;
             controls::close_panel(app);
             app.input = input::editor(&draft, app.lang);
@@ -508,9 +518,10 @@ fn handle_ui_event(app: &mut App, ev: UiEvent) {
         }
         UiEvent::SessionRestored { id, records } => {
             app.queue = queue::Queue::default();
-            let text = app.images.text(&app.input.lines().join("\n"));
+            let text = app.images.text(&app.input.lines().join("\n"), &app.pastes);
             app.input = input::editor(&text, app.lang);
             app.images.clear();
+            app.pastes = Default::default();
             app.clipboard_pending = None;
             app.graph = Default::default();
             app.transcript.restore(records);
@@ -572,9 +583,10 @@ fn handle_ui_event(app: &mut App, ev: UiEvent) {
         }
         UiEvent::SessionReset => {
             app.queue = queue::Queue::default();
-            let text = app.images.text(&app.input.lines().join("\n"));
+            let text = app.images.text(&app.input.lines().join("\n"), &app.pastes);
             app.input = input::editor(&text, app.lang);
             app.images.clear();
+            app.pastes = Default::default();
             app.clipboard_pending = None;
             app.graph = Default::default();
             app.transcript.reset();
@@ -598,16 +610,18 @@ fn handle_ui_event(app: &mut App, ev: UiEvent) {
     }
 }
 
-fn sync_images(app: &mut App) {
-    app.images.sync(&app.input);
+fn sync_draft(app: &mut App) {
+    app.pastes.sync(&app.input);
+    app.images.sync(&app.input, &app.pastes);
     if let Some(side) = &mut app.btw {
-        side.app.images.sync(&side.app.input);
+        side.app.pastes.sync(&side.app.input);
+        side.app.images.sync(&side.app.input, &side.app.pastes);
     }
 }
 
 fn handle_paste(app: &mut App, pasted: &str) {
     handle_paste_inner(app, pasted);
-    sync_images(app);
+    sync_draft(app);
 }
 
 fn handle_paste_inner(app: &mut App, pasted: &str) {
@@ -629,26 +643,29 @@ fn handle_paste_inner(app: &mut App, pasted: &str) {
     if app.transcript.detailed() {
         return;
     }
-    let pasted = text::clean(&pasted.replace("\r\n", "\n").replace('\r', "\n"));
     match &mut app.panel {
         Some(Panel::History { query, selected }) => {
-            query.push_str(&pasted.replace('\n', " "));
+            query.push_str(&text::clean_paste(pasted).replace('\n', " "));
             *selected = 0;
         }
         None => {
-            app.input.insert_str(pasted);
-            app.history.reset_navigation();
-            app.menu_dismissed = true;
-            app.hint = None;
+            paste_text(app, pasted);
         }
         _ => {}
     }
 }
 
+fn paste_text(app: &mut App, text: &str) {
+    app.pastes.insert(&mut app.input, text::clean_paste(text));
+    app.history.reset_navigation();
+    app.menu_dismissed = true;
+    app.hint = None;
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) {
-    sync_images(app);
+    sync_draft(app);
     handle_key_inner(app, key);
-    sync_images(app);
+    sync_draft(app);
 }
 
 fn handle_key_inner(app: &mut App, key: KeyEvent) {
@@ -752,6 +769,7 @@ fn handle_key_inner(app: &mut App, key: KeyEvent) {
                     app.session.send(SessionCommand::Cancel);
                     app.input = new_input(app.lang);
                     app.images.clear();
+                    app.pastes = Default::default();
                     app.clipboard_pending = None;
                     app.history.reset_navigation();
                 }
@@ -851,8 +869,13 @@ fn handle_key_inner(app: &mut App, key: KeyEvent) {
             let before = app.input.lines().to_vec();
             if key.modifiers.is_empty() && matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
             {
-                app.images
+                app.pastes
                     .select_for_delete(&mut app.input, key.code == KeyCode::Backspace);
+                app.images.select_for_delete(
+                    &mut app.input,
+                    key.code == KeyCode::Backspace,
+                    &app.pastes,
+                );
             }
             app.input.input(key);
             if app.input.lines() != before {
@@ -864,8 +887,8 @@ fn handle_key_inner(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn consume_input(app: &mut App, text: &str) {
-    if let Err(e) = app.history.record(&app.images.text(text)) {
+fn consume_input(app: &mut App, text: &str) -> pastes::Pastes {
+    if let Err(e) = app.history.record(&app.images.text(text, &app.pastes)) {
         app.push(EntryKind::Note(i18n::fill(
             app.lang,
             Key::NoteHistorySaveFailed,
@@ -875,6 +898,7 @@ fn consume_input(app: &mut App, text: &str) {
     app.input = new_input(app.lang);
     app.menu_selected = 0;
     app.menu_dismissed = false;
+    std::mem::take(&mut app.pastes)
 }
 
 fn submit(app: &mut App) {
@@ -882,8 +906,13 @@ fn submit(app: &mut App) {
 }
 
 fn submit_with_priority(app: &mut App, immediate: bool) {
-    app.images.sync(&app.input);
-    let text = app.input.lines().join("\n").trim().to_string();
+    app.images.sync(&app.input, &app.pastes);
+    let raw = app.input.lines().join("\n");
+    let text = raw.trim();
+    // A leading slash pasted as part of a folded code block is ordinary content.
+    let command = text
+        .strip_prefix('/')
+        .filter(|_| !app.pastes.contains(raw.len() - raw.trim_start().len()));
     if app.clipboard_pending.is_some() {
         app.hint = Some(i18n::text(app.lang, Key::ClipboardLoading).into());
         return;
@@ -891,8 +920,13 @@ fn submit_with_priority(app: &mut App, immediate: bool) {
     if text.is_empty() && app.images.is_empty() {
         return;
     }
-    if !app.temporary && !app.restarting && text.split_whitespace().next() == Some("/btw") {
-        let question = text.strip_prefix("/btw").unwrap().trim();
+    if !app.temporary
+        && !app.restarting
+        && command.is_some()
+        && text.split_whitespace().next() == Some("/btw")
+    {
+        let mut pastes = std::mem::take(&mut app.pastes);
+        let question = pastes.strip_prefix(&raw, raw.len() - raw.trim_start().len() + "/btw".len());
         app.input = new_input(app.lang);
         app.menu_selected = 0;
         app.menu_dismissed = false;
@@ -900,62 +934,65 @@ fn submit_with_priority(app: &mut App, immediate: bool) {
         btw::open(app, "");
         if let Some(side) = &mut app.btw {
             side.app.images = images;
+            side.app.pastes = pastes;
             if !question.is_empty() || !side.app.images.is_empty() {
-                btw::submit(&mut side.app, question.to_owned());
+                btw::submit(&mut side.app, question);
             }
         }
         return;
     }
     if app.temporary {
-        btw::submit(app, text);
+        btw::submit(app, raw);
         return;
     }
-    if matches!(text.as_str(), "/quit" | "/q") {
-        consume_input(app, &text);
+    if matches!(command, Some("quit" | "q")) {
+        consume_input(app, &raw);
         app.quit = true;
         return;
     }
-    if text == "/new" && !app.restarting {
+    if command == Some("new") && !app.restarting {
         app.queue = queue::Queue::default();
-        consume_input(app, &text);
+        consume_input(app, &raw);
         app.restarting = true;
         app.start(i18n::text(app.lang, Key::StatusNewSession));
         app.session.send(SessionCommand::NewSession);
         return;
     }
     // Live settings and panels also work during an active turn.
-    if matches!(
-        text.as_str(),
-        "/help" | "/tasks" | "/todos" | "/tree" | "/extensions"
-    ) || text == "/lang"
-        || text.starts_with("/lang ")
-        || text == "/permissions"
-        || text.starts_with("/permissions ")
-        || text == "/theme"
-        || text.starts_with("/theme ")
-    {
-        // A rejected command (bad /lang argument) keeps the draft for editing.
-        if handle_command(app, text.trim_start_matches('/')) {
-            consume_input(app, &text);
+    if let Some(cmd) = command {
+        let live = matches!(
+            cmd,
+            "help" | "tasks" | "todos" | "tree" | "extensions" | "lang" | "permissions" | "theme"
+        ) || ["lang ", "permissions ", "theme "]
+            .iter()
+            .any(|prefix| cmd.starts_with(prefix));
+        if !live && (app.restarting || app.busy) {
+            app.hint = Some(i18n::text(app.lang, Key::NoteBusyDraftKept).into());
+        } else if handle_command(app, cmd) {
+            consume_input(app, &raw);
         }
         return;
     }
-    if app.restarting || (app.busy && text.starts_with('/')) {
+    if app.restarting {
         app.hint = Some(i18n::text(app.lang, Key::NoteBusyDraftKept).into());
         return;
     }
-    if let Some(cmd) = text.strip_prefix('/') {
-        if handle_command(app, cmd) {
-            consume_input(app, &text);
-        }
-        return;
-    }
-    consume_input(app, &text);
-    queue::submit(app, text, immediate);
+    let pastes = consume_input(app, &raw);
+    let text = if pastes.is_empty() {
+        text.to_owned()
+    } else {
+        raw
+    };
+    queue::submit(app, text, pastes, immediate);
 }
 
-fn send_draft(app: &mut App, text: String) {
-    let (text, images) = app.images.take_message(&text);
+fn send_draft(
+    app: &mut App,
+    text: String,
+    mut attachments: attachments::DraftImages,
+    pastes: &pastes::Pastes,
+) {
+    let (text, images) = attachments.take_message(&text, pastes);
     app.push(EntryKind::User(
         crate::llm::Message::user_with_images(&text, images.clone()).display_content(),
     ));
