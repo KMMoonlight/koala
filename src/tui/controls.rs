@@ -35,7 +35,8 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.input.insert_newline();
             return true;
         }
-        return super::mentions::handle_key(app, key) || app.composer.navigate(&mut app.input, key);
+        return super::mentions::handle_key(app, key)
+            || app.composer.navigate(&mut app.input, &app.pastes, key);
     }
     if app.permission.is_some() {
         return false;
@@ -115,7 +116,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             _ => {}
         }
     }
-    if app.composer.navigate(&mut app.input, key) {
+    if app.composer.navigate(&mut app.input, &app.pastes, key) {
         return true;
     }
     match key.code {
@@ -126,6 +127,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 app.history.reset_navigation();
                 app.input = input::editor(&text.text, app.lang);
                 app.images = text.images;
+                app.pastes = text.pastes;
             } else {
                 app.history.previous(&mut app.input, app.lang);
             }

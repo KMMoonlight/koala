@@ -208,7 +208,7 @@ pub(super) fn handle(app: &mut App, event: MouseEvent) {
             app.mouse.dragging = None;
             app.input.cancel_selection();
             if app.composer.area.contains(pointer.into()) {
-                app.composer.point(&mut app.input, pointer);
+                app.composer.point(&mut app.input, &app.pastes, pointer);
                 app.input.start_selection();
                 app.mouse.dragging = Some(Target::Input);
             } else if app.mouse.output_area.contains(pointer.into())
@@ -227,7 +227,7 @@ pub(super) fn handle(app: &mut App, event: MouseEvent) {
         MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
             app.mouse.pointer = pointer;
             match app.mouse.dragging {
-                Some(Target::Input) => app.composer.point(&mut app.input, pointer),
+                Some(Target::Input) => app.composer.point(&mut app.input, &app.pastes, pointer),
                 Some(Target::Output) => {
                     if matches!(event.kind, MouseEventKind::Drag(_)) {
                         let area = app.mouse.output_area;

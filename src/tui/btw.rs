@@ -71,8 +71,10 @@ pub(super) fn submit(app: &mut App, text: String) {
     }
     // Temporary input never enters the persistent input history, including /btw args.
     app.input = new_input(app.lang);
+    let pastes = std::mem::take(&mut app.pastes);
+    let images = std::mem::take(&mut app.images);
     app.transcript.scroll(Scroll::End);
-    send_draft(app, text);
+    send_draft(app, text, images, &pastes);
 }
 
 #[cfg(test)]

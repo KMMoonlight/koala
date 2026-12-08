@@ -13,19 +13,18 @@ pub(super) struct Queue {
 pub(super) struct Draft {
     pub text: String,
     pub images: super::attachments::DraftImages,
+    pub pastes: super::pastes::Pastes,
 }
 
 fn start(app: &mut App, draft: Draft) {
     app.transcript.scroll(Scroll::End);
-    // send_draft consumes attachments; preserve the unrelated editor draft.
-    let editor_images = std::mem::replace(&mut app.images, draft.images);
-    super::send_draft(app, draft.text);
-    app.images = editor_images;
+    super::send_draft(app, draft.text, draft.images, &draft.pastes);
 }
 
-pub(super) fn submit(app: &mut App, text: String, immediate: bool) {
+pub(super) fn submit(app: &mut App, text: String, pastes: super::pastes::Pastes, immediate: bool) {
     let text = Draft {
         text,
+        pastes,
         images: std::mem::take(&mut app.images),
     };
     if !app.busy {

@@ -32,7 +32,9 @@ fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
             .min((area.height / 4) as usize) as u16
     };
     // Two border cells and the two-cell prompt sit outside the draft.
-    let draft = composer::Wrapped::new(&app.input, area.width.saturating_sub(4));
+    let projection = app.pastes.project(&app.input);
+    let display = projection.as_ref().map_or(&app.input, |p| &p.display);
+    let draft = composer::Wrapped::new(display, area.width.saturating_sub(4));
     let input_height = queue_height + draft.height() + 2;
     let todos = panels::todos(app);
     let todo_height =
@@ -102,7 +104,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, terminal_selection: bool) {
         let editor =
             Layout::vertical([Constraint::Length(queue_height), Constraint::Min(1)]).split(rows[6]);
         draw_queue(f, app, editor[0]);
-        app.composer = draw_input(f, app, editor[1], &draft);
+        app.composer = draw_input(f, app, editor[1], &draft, display);
     } else {
         app.composer = Default::default();
     }
@@ -273,7 +275,7 @@ fn draw_queue(f: &mut Frame, app: &App, area: Rect) {
     // Show the newest entries, including the one ↑ will retrieve.
     let skip = app.queue.pending.len().saturating_sub(visible);
     for (index, draft) in app.queue.pending.iter().enumerate().skip(skip) {
-        let mut preview = text::clean(&draft.text).replace('\n', " ↵ ");
+        let mut preview = text::clean(&draft.pastes.preview(&draft.text)).replace('\n', " ↵ ");
         if !draft.images.is_empty() {
             preview.push_str(&format!(" [Image ×{}]", draft.images.len()));
         }
@@ -290,6 +292,7 @@ fn draw_input(
     app: &App,
     area: Rect,
     draft: &composer::Wrapped,
+    display: &super::TextArea,
 ) -> composer::Viewport {
     let border_style = if app.permission.is_some() {
         theme::border()
@@ -324,7 +327,7 @@ fn draw_input(
         inner.height,
     );
     let focused = app.panel.is_none() && app.permission.is_none() && !app.extension_ui.active();
-    draft.draw(f, &app.input, &mut viewport, focused);
+    draft.draw(f, display, &mut viewport, focused);
     viewport
 }
 

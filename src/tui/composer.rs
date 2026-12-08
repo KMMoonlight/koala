@@ -184,7 +184,7 @@ impl<'a> Wrapped<'a> {
 }
 
 // TextArea's absolute jump takes u16 coordinates, even for longer drafts.
-fn jump(input: &mut TextArea<'_>, (row, col): (usize, usize)) {
+pub(super) fn jump(input: &mut TextArea<'_>, (row, col): (usize, usize)) {
     if let (Ok(y), Ok(x)) = (u16::try_from(row), u16::try_from(col)) {
         input.move_cursor(CursorMove::Jump(y, x));
     } else {
@@ -204,11 +204,18 @@ fn jump(input: &mut TextArea<'_>, (row, col): (usize, usize)) {
 }
 
 impl Viewport {
-    pub fn point(&self, input: &mut TextArea<'_>, (x, y): (u16, u16)) {
+    pub fn point(
+        &self,
+        input: &mut TextArea<'_>,
+        pastes: &super::pastes::Pastes,
+        (x, y): (u16, u16),
+    ) {
         if self.area.is_empty() {
             return;
         }
-        let wrapped = Wrapped::new(input, self.area.width);
+        let projection = pastes.project(input);
+        let display = projection.as_ref().map_or(&*input, |p| &p.display);
+        let wrapped = Wrapped::new(display, self.area.width);
         let row = if y < self.area.y {
             self.top.saturating_sub(1)
         } else {
@@ -216,10 +223,15 @@ impl Viewport {
         }
         .min(wrapped.rows.len() - 1);
         let pos = wrapped.position(row, x.saturating_sub(self.area.x) as usize, true);
-        jump(input, pos);
+        jump(input, projection.as_ref().map_or(pos, |p| p.original(pos)));
     }
 
-    pub fn navigate(&self, input: &mut TextArea<'_>, key: KeyEvent) -> bool {
+    pub fn navigate(
+        &self,
+        input: &mut TextArea<'_>,
+        pastes: &super::pastes::Pastes,
+        key: KeyEvent,
+    ) -> bool {
         if self.area.is_empty() {
             return false;
         }
@@ -230,7 +242,9 @@ impl Viewport {
             (KeyCode::Char('v'), KeyModifiers::ALT) => -(self.area.height as isize),
             _ => return false,
         };
-        let wrapped = Wrapped::new(input, self.area.width);
+        let projection = pastes.project(input);
+        let display = projection.as_ref().map_or(&*input, |p| &p.display);
+        let wrapped = Wrapped::new(display, self.area.width);
         let (row, x) = wrapped.cursor;
         let target = row.saturating_add_signed(delta).min(wrapped.rows.len() - 1);
         if target == row {
@@ -244,7 +258,7 @@ impl Viewport {
         } else {
             input.cancel_selection();
         }
-        jump(input, pos);
+        jump(input, projection.as_ref().map_or(pos, |p| p.original(pos)));
         true
     }
 }
