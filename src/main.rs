@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod iterm2;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use koala::agent::agentmem::{AgentMemory, Kind, Note, Scope};
@@ -161,16 +164,13 @@ async fn main() -> Result<()> {
             );
         }
         #[cfg(target_os = "macos")]
-        Command::SetupIterm2 => {
-            use anyhow::Context;
-            let status = std::process::Command::new("python3")
-                .args(["-I", "-c", include_str!("../scripts/setup-iterm2.py")])
-                .status()
-                .context("Running iTerm2 setup requires Python 3 on PATH")?;
-            anyhow::ensure!(status.success(), "iTerm2 profile setup failed");
-        }
+        Command::SetupIterm2 => iterm2::install(false)?,
         Command::Memory { command } => memory_command(command)?,
-        Command::Chat => tui::run(&config::Config::load()?).await?,
+        Command::Chat => {
+            #[cfg(target_os = "macos")]
+            iterm2::refresh_if_installed();
+            tui::run(&config::Config::load()?).await?;
+        }
     }
     Ok(())
 }

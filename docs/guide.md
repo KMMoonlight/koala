@@ -346,7 +346,7 @@ Cmd+Enter 不清空原队列，新任务结束后继续队列。Ctrl+C / Esc 单
 
 ### iTerm2 快捷键设置
 
-在 macOS 上运行一次 `koala setup-iterm2`（需要 Python 3）。它会为前台运行 Koala 的 iTerm2 窗格安装专用配置，再次运行会更新映射。然后从平时使用的窗格启动 `koala`。
+在 macOS 上运行一次 `koala setup-iterm2`（需要 Python 3）。它会为前台运行 Koala 的 iTerm2 窗格安装专用配置，然后从平时使用的窗格启动 `koala`。以后升级 Koala 时，首次从 iTerm2 启动对话会自动更新有变动的映射。
 
 | 按键 | 在 Koala 中的作用 |
 | --- | --- |

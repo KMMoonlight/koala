@@ -1,4 +1,6 @@
 """Install Koala's foreground-job key mappings as an iTerm2 dynamic profile."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,7 +48,7 @@ def shortcuts():
     return bindings
 
 
-def configure(preferences, directory):
+def configure(preferences, directory, revision, refresh=False):
     profiles = preferences.get("New Bookmarks", [])
     path = directory / "Koala.json"
     if path.is_symlink():
@@ -56,10 +58,14 @@ def configure(preferences, directory):
     except FileNotFoundError:
         original = None
     if original is None:
+        if refresh:
+            return None
         profile = {"Name": "Koala", "Guid": PROFILE_GUID}
         document = {"Profiles": [profile]}
     else:
         document = json.loads(original)
+        if refresh and "Koala Shortcut Revision" not in document:
+            return None
         entries = document["Profiles"]
         if (len(entries) != 1 or entries[0].get("Name") != "Koala"
                 or "&koala" not in entries[0].get("Bound Hosts", [])
@@ -90,6 +96,7 @@ def configure(preferences, directory):
     profile["Keyboard Map"] = keymap
     profile["Bound Hosts"] = list(dict.fromkeys(profile.get("Bound Hosts", []) + RULES))
 
+    document["Koala Shortcut Revision"] = revision
     directory.mkdir(parents=True, exist_ok=True)
     content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     if content == original:
@@ -111,7 +118,14 @@ def main():
                               capture_output=True, check=True)
     prefs = plistlib.loads(exported.stdout)
     directory = Path.home() / "Library/Application Support/iTerm2/DynamicProfiles"
-    print(f"Koala iTerm2 profile: {configure(prefs, directory)}")
+    # The binary embeds this file and passes its digest. Computing the same
+    # digest also lets a source checkout run the installer directly.
+    revision = (sys.argv[1] if len(sys.argv) > 1 else
+                base64.b64encode(hashlib.sha256(Path(__file__).read_bytes()).digest()).decode())
+    refresh = "--refresh" in sys.argv[2:]
+    path = configure(prefs, directory, revision, refresh)
+    if not refresh:
+        print(f"Koala iTerm2 profile: {path}")
 
 
 if __name__ == "__main__":
