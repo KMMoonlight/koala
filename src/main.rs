@@ -15,6 +15,10 @@ struct Cli {
 enum Command {
     /// Start an interactive chat session (default)
     Chat,
+    /// Install or update the Koala-only iTerm2 shortcut profile (requires Python 3)
+    #[cfg(target_os = "macos")]
+    #[command(name = "setup-iterm2")]
+    SetupIterm2,
     /// Inspect and maintain curated private memory for the current project
     Memory {
         #[command(subcommand)]
@@ -155,6 +159,15 @@ async fn main() -> Result<()> {
                 "Installed. Add to [extensions].manifests in ~/.koala/config.toml:\n{}",
                 serde_json::to_string(&manifest)?
             );
+        }
+        #[cfg(target_os = "macos")]
+        Command::SetupIterm2 => {
+            use anyhow::Context;
+            let status = std::process::Command::new("python3")
+                .args(["-I", "-c", include_str!("../scripts/setup-iterm2.py")])
+                .status()
+                .context("Running iTerm2 setup requires Python 3 on PATH")?;
+            anyhow::ensure!(status.success(), "iTerm2 profile setup failed");
         }
         Command::Memory { command } => memory_command(command)?,
         Command::Chat => tui::run(&config::Config::load()?).await?,
