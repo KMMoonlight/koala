@@ -294,7 +294,7 @@ Enter 在空闲时发送、执行中加入队列；Cmd+Enter 中断当前任务�
 整段粘贴只插入草稿，不会自动发送。排队后输入框清空，输入框上方显示待执行消息；当前任务结束后按提交顺序逐条执行。
 Cmd+Enter 不清空原队列，新任务结束后继续队列。Ctrl+C / Esc 单独中断时暂停队列，
 待执行消息仍可取回编辑；发送下一条消息后恢复接续。新建或切换会话会清空队列。
-Cmd+Enter 需要终端支持 Kitty 键盘协议并将 Command 修饰键传给程序；若被终端快捷键拦截，需调整终端映射。
+终端需要把带 Command 修饰键的 Enter 传给 Koala。如果在 iTerm2 中按键触发全屏，请参阅下方的 [iTerm2 快捷键设置](#iterm2-快捷键设置)。
 
 `Ctrl+V` 从系统剪贴板粘贴图片（无图片时粘贴文本）。图片会在输入框光标处显示为 `[image 1]`、`[image 2]` 等可编辑标记；
 可连续粘贴多张，再按 Enter 一起发送，也可以不输入文字直接发送图片。
@@ -343,6 +343,17 @@ Cmd+Enter 需要终端支持 Kitty 键盘协议并将 Command 修饰键传给程
 每次主 Agent 请求只注入当前会话最近 12 个后台任务的状态索引（描述最多 80 字符，不包含结果正文）。
 模型通过 `background_tasks` 分页列出其余任务，或按 ID 分页读取结果（每页最多 4,000 UTF-8 字节）；
 返回的 `next_offset` 用于继续读取。`/new` 后旧任务索引和结果不会进入新会话。
+
+### iTerm2 快捷键设置
+
+iTerm2 默认用 `⌘ Enter` 切换全屏。可以为 Koala 建立专用配置，让这个按键在对话中立即提交输入。
+
+1. 打开 iTerm2 设置中的 **Profiles**，复制平时使用的配置，将副本命名为 `Koala`。
+2. 在副本的 **Keys → Key Mappings** 中添加映射。快捷键按 `⌘ Enter`，动作选 **Send Escape Sequence**，内容填 `[13;9u`。iTerm2 会自动加上开头的 ESC。
+3. 在副本的 **Advanced → Automatic Profile Switching** 中添加规则 `&koala`。iTerm2 3.6 起按完整命令行匹配，如果平时用 `koala` 加参数启动，再添加一条 `&koala *`。
+
+从原来的配置启动 `koala`，输入 `/help` 后按 `⌘ Enter` 应打开帮助。退出 Koala 后，iTerm2 会切回原配置。
+如果配置没有自动切换，请查看 iTerm2 对 Shell Integration 和匹配规则的说明。[iTerm2 自动切换配置](https://iterm2.com/documentation-automatic-profile-switching.html)
 
 ## 后台任务
 
